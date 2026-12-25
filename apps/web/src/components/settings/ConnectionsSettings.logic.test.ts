@@ -1,6 +1,7 @@
 import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  formatDesktopSshConnectionError,
   isServerNetworkAccessible,
   resolveLocalVersionStatusLabel,
 } from "./ConnectionsSettings.logic";
@@ -13,6 +14,40 @@ describe("isServerNetworkAccessible", () => {
     { authPolicy: "loopback-browser", directEndpoints: served, expected: true },
   ] as const)("$authPolicy with $directEndpoints.length endpoints", (row) => {
     expect(isServerNetworkAccessible(row)).toBe(row.expected);
+  });
+});
+
+describe("formatDesktopSshConnectionError", () => {
+  const IPC = "Error invoking remote method 'desktop:ensure-ssh-environment': ";
+  it.each([
+    [
+      `${IPC}DesktopSshConnectError: [ssh_connect:blocked-on-device] [cloudflare_one:not-connected] ssh: connect to host 10.88.99.2 port 22: Permission denied`,
+      "ssh: connect to host 10.88.99.2 port 22: Permission denied",
+    ],
+    [
+      `${IPC}DesktopSshConnectError: [ssh_connect:timeout] ssh: connect to host devbox port 22: Connection timed out`,
+      "ssh: connect to host devbox port 22: Connection timed out",
+    ],
+    [
+      "[ssh_auth_cancelled:timeout] SSH authentication timed out for devbox.",
+      "SSH authentication timed out for devbox.",
+    ],
+    [
+      "[ssh_auth_cancelled:user] SSH authentication cancelled for devbox.",
+      "SSH authentication cancelled for devbox.",
+    ],
+    [`${IPC}SshCommandError: Host key verification failed.`, "Host key verification failed."],
+    ["  ", "Failed to connect SSH host."],
+  ])("shows %s as %s", (message, expected) => {
+    expect(formatDesktopSshConnectionError(new Error(message))).toBe(expected);
+  });
+
+  it("keeps a marker that the host printed inside its own output", () => {
+    expect(
+      formatDesktopSshConnectionError(
+        new Error(`${IPC}SshCommandError: motd: [ssh_connect:dns] scheduled maintenance`),
+      ),
+    ).toBe("motd: [ssh_connect:dns] scheduled maintenance");
   });
 });
 

@@ -7,12 +7,14 @@ import { readHostedPairingRequest } from "../../hostedPairing";
 import type { MessageResolver } from "../../i18n/messages";
 import { formatDateTimeTimestamp } from "../../timestampFormat";
 import type { AuthClientMetadata, ServerAuthPolicy } from "@t3tools/contracts/auth";
-import type {
-  DesktopBridge,
-  DesktopServerExposureState,
-  DesktopSshEnvironmentTarget,
-  DesktopUpdateState,
-  DesktopWslState,
+import {
+  type DesktopBridge,
+  type DesktopServerExposureState,
+  type DesktopSshEnvironmentTarget,
+  type DesktopUpdateState,
+  type DesktopWslState,
+  parseSshAuthCancelled,
+  parseSshConnectFailure,
 } from "@t3tools/contracts/ipc";
 import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
@@ -246,12 +248,11 @@ export function formatDesktopSshConnectionError(
   const fallback = resolve(msg("Failed to connect SSH host."));
   const rawMessage =
     error instanceof Error ? (thrownErrorMessage(error, resolve) ?? error.message) : fallback;
-  const withoutIpcPrefix = rawMessage.replace(
-    /^Error invoking remote method 'desktop:ensure-ssh-environment':\s*/u,
-    "",
-  );
-  const withoutTaggedErrorPrefix = withoutIpcPrefix.replace(/^Ssh[A-Za-z]+Error:\s*/u, "");
-  return withoutTaggedErrorPrefix.trim() || fallback;
+  // Both parsers drop the Electron IPC prefix and the error tag; each also drops its own marker.
+  const unanswered = parseSshAuthCancelled(rawMessage);
+  const message =
+    unanswered.reason === null ? parseSshConnectFailure(rawMessage).message : unanswered.message;
+  return message.trim() || fallback;
 }
 
 /** A loopback server advertises a direct endpoint only once its Tailscale Serve URL answers. */
