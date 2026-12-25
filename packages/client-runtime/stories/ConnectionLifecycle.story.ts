@@ -1,9 +1,46 @@
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
+import { formatSshConnectFailure } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 
+import {
+  BearerConnectionCredential,
+  SshConnectionProfile,
+  SshConnectionRegistration,
+} from "../src/connection/catalog.ts";
+import { ConnectionBlockedError, SshConnectionTarget } from "../src/connection/model.ts";
+import { sshPreparationFailure } from "../src/connection/sshFailure.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Auth, Connection } = Story;
+
+// Steps the wall clock the way a time correction after a resume does: the time of day jumps,
+// elapsed time and pending sleeps do not.
+const withWallClockStep = <E>(
+  stepMillis: number,
+  story: (stepWallClock: ReturnType<typeof Story.do>) => Effect.Effect<void, E>,
+) =>
+  Clock.clockWith((clock) => {
+    let offsetMillis = 0;
+    const millis = () => clock.currentTimeMillisUnsafe() + offsetMillis;
+    const nanos = () => clock.currentTimeNanosUnsafe() + BigInt(offsetMillis) * 1_000_000n;
+    return story(
+      Story.do(`wall clock steps by ${stepMillis} ms`, () => {
+        offsetMillis += stepMillis;
+      }),
+    ).pipe(
+      Effect.provideService(Clock.Clock, {
+        ...clock,
+        currentTimeMillisUnsafe: millis,
+        currentTimeMillis: Effect.sync(millis),
+        currentTimeNanosUnsafe: nanos,
+        currentTimeNanos: Effect.sync(nanos),
+      }),
+    );
+  });
 
 describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
   it.effect(
@@ -991,6 +1028,170 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
     );
   });
 
+  it.effect("holds retries of a connect this device refused to a 30s ceiling", () => {
+    const SSH_TEXT = "ssh: connect to host 10.88.99.2 port 22: Permission denied";
+    // Each failing SSH environment retries eight times; the delays are what the user waits.
+    const retryDelays = (name: string, message: string) => {
+      const host = Story.Host.define(`env-ssh-${name}`, {
+        label: "meshhost-linux",
+        httpBaseUrl: `https://ssh-${name}.example.test`,
+      });
+      const profile = new SshConnectionProfile({
+        connectionId: `ssh-${name}`,
+        environmentId: host.environmentId,
+        label: "meshhost-linux",
+        target: { alias: "mesh-host", hostname: "10.88.99.2", username: "devuser", port: 22 },
+      });
+      const delays: Array<number> = [];
+      const steps = [
+        Story.do(`register SSH environment whose setup fails (${name})`, (state) => {
+          state.platform.ssh.setPrepareHandler(() => Effect.fail(sshPreparationFailure(message)));
+          return state.registry().register(
+            new SshConnectionRegistration({
+              target: new SshConnectionTarget({
+                environmentId: host.environmentId,
+                connectionId: profile.connectionId,
+                label: profile.label,
+              }),
+              profile,
+              credential: new BearerConnectionCredential({ token: "ssh-token" }),
+            }),
+          );
+        }),
+        Story.do(`collect eight retry delays (${name})`, (state) =>
+          Effect.gen(function* () {
+            for (let attempt = 1; attempt <= 8; attempt += 1) {
+              const current = yield* state.awaitState(
+                host.environmentId,
+                (next) => next.phase === "backoff" && next.attempt === attempt,
+                `backoff ${attempt}`,
+              );
+              const delay = current.retryAt! - (yield* Clock.currentTimeMillis);
+              delays.push(delay);
+              yield* TestClock.adjust(delay);
+            }
+          }),
+        ),
+      ];
+      return { host, delays, steps };
+    };
+    const refused = retryDelays(
+      "refused",
+      formatSshConnectFailure(
+        { kind: "blocked-on-device", cloudflareOne: "not-connected" },
+        SSH_TEXT,
+      ),
+    );
+    const blocked = retryDelays(
+      "blocked",
+      formatSshConnectFailure({ kind: "blocked-on-device" }, SSH_TEXT),
+    );
+    const unreachable = retryDelays(
+      "unreachable",
+      formatSshConnectFailure(
+        { kind: "unreachable" },
+        "ssh: connect to host 10.88.99.2 port 22: No route to host",
+      ),
+    );
+
+    return Story.make({
+      name: "local-refusal-retry-ceiling",
+      hosts: [refused.host, blocked.host, unreachable.host],
+    })(
+      ...refused.steps,
+      Story.do("a refused connect never waits longer than 30s", () => {
+        expect(refused.delays).toHaveLength(8);
+        expect(Math.max(...refused.delays)).toBeLessThanOrEqual(30_000);
+        // Held at the ceiling, not reset: the ladder still climbed to it.
+        expect(refused.delays.at(-1)).toBeGreaterThanOrEqual(15_000);
+      }),
+      ...blocked.steps,
+      Story.do("nor does one with no known VPN cause", () => {
+        expect(blocked.delays).toHaveLength(8);
+        expect(Math.max(...blocked.delays)).toBeLessThanOrEqual(30_000);
+      }),
+      ...unreachable.steps,
+      Story.do("any other network failure keeps the full ladder", () => {
+        expect(unreachable.delays.at(-1)).toBeGreaterThan(30_000);
+      }),
+    );
+  });
+
+  it.effect(
+    "leaves an unanswered SSH password prompt closed on a network change, and asks again when the user returns or retries",
+    () => {
+      const host = Story.Host.define("env-ssh-prompt", {
+        label: "meshhost-linux",
+        httpBaseUrl: "https://ssh-prompt.example.test",
+      });
+      const profile = new SshConnectionProfile({
+        connectionId: "ssh-prompt",
+        environmentId: host.environmentId,
+        label: "meshhost-linux",
+        target: { alias: "mesh-host", hostname: "10.88.99.2", username: "devuser", port: 22 },
+      });
+      // Every setup opens the password prompt, which the user cancels.
+      let prompts = 0;
+      const expectPrompts = (count: number) =>
+        Story.do(`the prompt has opened ${count} time(s)`, (state) =>
+          Effect.gen(function* () {
+            const current = yield* state.awaitState(
+              host.environmentId,
+              (next) => next.phase === "blocked",
+              "blocked",
+            );
+            expect(current.lastFailure?.reason).toBe("authentication");
+            expect(prompts).toBe(count);
+          }),
+        );
+
+      return Story.make({ name: "ssh-prompt-unanswered", hosts: [host] })(
+        Story.do("register an SSH environment whose password prompt is cancelled", (state) => {
+          state.platform.ssh.setPrepareHandler(() =>
+            Effect.suspend(() => {
+              prompts += 1;
+              return Effect.fail(
+                new ConnectionBlockedError({
+                  reason: "authentication",
+                  detail: "SSH authentication cancelled for mesh-host.",
+                }),
+              );
+            }),
+          );
+          return state.registry().register(
+            new SshConnectionRegistration({
+              target: new SshConnectionTarget({
+                environmentId: host.environmentId,
+                connectionId: profile.connectionId,
+                label: profile.label,
+              }),
+              profile,
+              credential: new BearerConnectionCredential({ token: "ssh-token" }),
+            }),
+          );
+        }),
+        Story.Client.awaitPhase(host, "blocked"),
+        expectPrompts(1),
+
+        // A flapping VPN adapter raises this signal for as long as it flaps.
+        Story.Network.wakeup("network-changed"),
+        Story.settle(),
+        Story.advance("1 minute"),
+        Story.Network.wakeup("network-changed"),
+        Story.settle(),
+        expectPrompts(1),
+
+        Story.Network.wakeup("application-active"),
+        Story.settle(),
+        expectPrompts(2),
+
+        Story.Client.retryNow(host),
+        Story.settle(),
+        expectPrompts(3),
+      );
+    },
+  );
+
   it.effect(
     "redials at once on a long wake while the interrupted retry's socket is opening",
     () => {
@@ -1034,6 +1235,391 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
         Story.do("the wake redialed within 100 ms", () => {
           expect(socketsSoonAfterWake).toBe(3);
         }),
+      );
+    },
+  );
+
+  it.effect("does not count a short session as stable when the wall clock jumps forward", () => {
+    const box = Story.Host.define("env-wall-clock-forward", {
+      label: "Workstation",
+      httpBaseUrl: "https://wall-clock-forward.example.test",
+    });
+
+    return withWallClockStep(8 * 3_600_000, (stepWallClock) =>
+      Story.make({ name: "wall-clock-forward-step-short-session", hosts: [box] })(
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        // The first loss retries almost at once and counts on the ladder.
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+        Story.advance("250 millis"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+
+        // Three seconds of session with an 8 hour clock correction in the middle.
+        Story.advance("1 second"),
+        stepWallClock,
+        Story.advance("2 seconds"),
+        Connection.remember(box),
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+        Story.advance("1 second"),
+        Story.Client.expectPhase(box, "backoff"),
+        Connection.expectTransport(box, { socketCountUnchanged: true }),
+        Story.advance("3 seconds"),
+        Story.Client.awaitConnected(box, { minGeneration: 3 }),
+      ),
+    );
+  });
+
+  it.effect("counts a long session as stable when the wall clock jumps back", () => {
+    const box = Story.Host.define("env-wall-clock-back", {
+      label: "Workstation",
+      httpBaseUrl: "https://wall-clock-back.example.test",
+    });
+
+    return withWallClockStep(-2 * 3_600_000, (stepWallClock) =>
+      Story.make({ name: "wall-clock-back-step-long-session", hosts: [box] })(
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+        Story.advance("250 millis"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+
+        // Sixty seconds of session with a 2 hour clock correction in the middle.
+        Story.advance("20 seconds"),
+        stepWallClock,
+        Story.advance("40 seconds"),
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+        // A stable session's loss is a first loss again, not the ladder's next step.
+        Connection.stepUntil(box, { step: "100 millis", maxSteps: 5, connected: true }),
+        Story.Client.expectConnected(box, { generation: 3 }),
+      ),
+    );
+  });
+
+  it.effect(
+    "backs off when every new session's socket goes silent, and still redials at once on an explicit retry",
+    () => {
+      const box = Story.Host.define("env-silent-sessions", {
+        label: "Mesh Box",
+        httpBaseUrl: "https://silent-sessions.example.test",
+      });
+      const expectNotBackingOff = Story.do("the retry is not waiting out the ladder", (state) =>
+        Effect.gen(function* () {
+          expect((yield* state.currentState(box.environmentId))?.phase).not.toBe("backoff");
+        }),
+      );
+
+      return Story.make({ name: "silent-sessions-back-off", hosts: [box] })(
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        // Every session connects, then its socket delivers nothing while the host answers HTTP.
+        Connection.setEndpoint(box, { suppressPong: true }),
+        Story.Host.setProbeBehavior(box, { mode: "silent" }),
+
+        // The socket is found silent within 4.5 s. The first such session is replaced almost
+        // at once.
+        Connection.sendPendingRpc(box),
+        Story.advance("6 seconds"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+
+        // The second in a row waits out the ladder (4 s at full jitter), the third twice that.
+        Connection.sendPendingRpc(box),
+        Story.advance("6 seconds"),
+        Story.Client.expectPhase(box, "backoff"),
+        Connection.expectTransport(box, { socketCount: 2 }),
+        Story.advance("4 seconds"),
+        Story.Client.awaitConnected(box, { minGeneration: 3 }),
+        Connection.sendPendingRpc(box),
+        Story.advance("6 seconds"),
+        Story.Client.expectPhase(box, "backoff"),
+        Story.advance("4500 millis"),
+        Story.Client.expectPhase(box, "backoff"),
+        Connection.expectTransport(box, { socketCount: 3 }),
+        Story.advance("3500 millis"),
+        Story.Client.awaitConnected(box, { minGeneration: 4 }),
+
+        // A retry the user asked for still starts over, however young the session is.
+        Story.Client.retryNow(box),
+        Story.advance("2600 millis"),
+        Story.advance("200 millis"),
+        expectNotBackingOff,
+        Story.Client.awaitConnected(box, { minGeneration: 5 }),
+      );
+    },
+  );
+
+  it.effect("backs off when a young session's own health check goes unanswered", () => {
+    const box = Story.Host.define("env-unanswered-check", {
+      label: "Mesh Box",
+      httpBaseUrl: "https://unanswered-check.example.test",
+    });
+
+    return Story.make({ name: "unanswered-own-health-check-backs-off", hosts: [box] })(
+      Story.Client.registerBearer(box),
+      Story.Client.awaitConnected(box, { minGeneration: 1 }),
+      Story.Host.dropSockets(box),
+      Story.Client.awaitPhase(box, "backoff"),
+      Story.advance("250 millis"),
+      Story.Client.awaitConnected(box, { minGeneration: 2 }),
+
+      // The socket still delivers frames and pongs, but no request is ever answered.
+      Story.Host.setProbeBehavior(box, { mode: "silent" }),
+      Connection.sendPendingRpc(box),
+      Story.advance("3 seconds"),
+      Connection.pushDiscovery(box, { availableEditors: ["zed"] }),
+      // The check gets its 15 s; the loss then waits out the ladder (4 s at full jitter).
+      Story.advance("15500 millis"),
+      Story.Client.expectPhase(box, "backoff"),
+      Connection.expectTransport(box, { socketCount: 2 }),
+      Story.Host.setProbeBehavior(box, { mode: "ok" }),
+      Story.advance("4 seconds"),
+      Story.Client.awaitConnected(box, { minGeneration: 3 }),
+    );
+  });
+
+  it.effect(
+    "redials a silent socket at once when a retry joins the session's own check, and while the network reports offline",
+    () => {
+      const box = Story.Host.define("env-silent-socket-asked", {
+        label: "Mesh Box",
+        httpBaseUrl: "https://silent-socket-asked.example.test",
+      });
+      const silenceSocket = (silent: boolean) => [
+        Connection.setEndpoint(box, { suppressPong: silent }),
+        Story.Host.setProbeBehavior(box, { mode: silent ? "silent" : "ok" }),
+      ];
+      const expectPhaseNot = (phase: "backoff" | "offline") =>
+        Story.do(`the environment is not in ${phase}`, (state) =>
+          Effect.gen(function* () {
+            expect((yield* state.currentState(box.environmentId))?.phase).not.toBe(phase);
+          }),
+        );
+
+      return Story.make({ name: "silent-socket-asked-and-offline", hosts: [box] })(
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+        Story.advance("250 millis"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+
+        // The session's own check is already running when the user retries.
+        ...silenceSocket(true),
+        Connection.sendPendingRpc(box),
+        Story.advance("2500 millis"),
+        Story.Client.retryNow(box),
+        Story.advance("2500 millis"),
+        Story.advance("200 millis"),
+        expectPhaseNot("backoff"),
+        Story.Client.awaitConnected(box, { minGeneration: 3 }),
+
+        // The device reports offline, wrongly: the host still answers, so nobody is parked.
+        ...silenceSocket(false),
+        Story.Network.setStatus("offline"),
+        Story.advance("1 second"),
+        Story.Client.expectConnected(box, { generation: 3 }),
+        ...silenceSocket(true),
+        Connection.sendPendingRpc(box),
+        Story.advance("6 seconds"),
+        expectPhaseNot("offline"),
+        Story.Client.awaitConnected(box, { minGeneration: 4 }),
+      );
+    },
+  );
+
+  it.effect(
+    "cools down a route whose sessions keep going silent and connects over the next one",
+    () => {
+      const preferred = "https://silent-preferred-route.example.test";
+      const fallback = "https://silent-fallback-route.example.test";
+      const box = Story.Host.define("env-silent-route", {
+        label: "Two Routes",
+        httpBaseUrl: preferred,
+        aliasOrigins: [fallback],
+      });
+
+      return Story.make({ name: "silent-route-cools-down", hosts: [box] })(
+        // The route paired last goes first among its kind.
+        Story.Client.registerBearer(box, {
+          httpBaseUrl: fallback,
+          connectionId: "bearer:fallback",
+        }),
+        Story.Client.registerBearer(box, {
+          httpBaseUrl: preferred,
+          connectionId: "bearer:preferred",
+        }),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Connection.expectState(box, { prepared: { httpBaseUrl: preferred } }),
+        Connection.setEndpoint(box, { origin: preferred, suppressPong: true }),
+        Story.Host.setProbeBehavior(box, { mode: "silent" }),
+
+        Connection.sendPendingRpc(box),
+        Story.advance("6 seconds"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+        Connection.expectState(box, { prepared: { httpBaseUrl: preferred } }),
+
+        // The second silent session in a row cools the route down for the retry.
+        Connection.sendPendingRpc(box),
+        Story.advance("6 seconds"),
+        Story.advance("4 seconds"),
+        Story.Client.awaitConnected(box, { minGeneration: 3 }),
+        Connection.expectState(box, { prepared: { httpBaseUrl: fallback } }),
+      );
+    },
+  );
+
+  it.effect(
+    "keeps a remote session through an explicit retry when its socket delivers a frame before a slow probe answer",
+    () => {
+      const box = Story.Host.define("env-retry-slow-probe", {
+        label: "Mesh Box",
+        httpBaseUrl: "https://retry-slow-probe.example.test",
+      });
+
+      return Story.make({ name: "retry-probe-on-slow-remote-session", hosts: [box] })(
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Connection.remember(box),
+
+        // A busy host answers the probe after 5 s; a frame arrives on the socket meanwhile.
+        Story.Host.setProbeBehavior(box, { mode: "ok", delay: "5 seconds" }),
+        Story.Client.retryNow(box),
+        Story.advance("1 second"),
+        Connection.pushDiscovery(box, { availableEditors: ["zed"] }),
+        Story.advance("5 seconds"),
+        Story.Client.expectConnected(box, { generation: 1 }),
+        Connection.expectTransport(box, { socketCountUnchanged: true }),
+
+        // A socket that delivers nothing is still replaced within the quick deadline.
+        Story.Client.retryNow(box),
+        Story.advance("3500 millis"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+      );
+    },
+  );
+
+  it.effect(
+    "lets an attempt that is opening its socket finish when the user retries, and redials at once if it then fails",
+    () => {
+      const box = Story.Host.define("env-retry-while-opening", {
+        label: "Slow Open",
+        httpBaseUrl: "https://retry-while-opening.example.test",
+      });
+      const holdSocketOpen = (hold: boolean) =>
+        Story.Host.configure(box, `hold socket open: ${hold}`, (host) => {
+          host.endpointBehavior().socketOpenSilent = hold;
+        });
+      const awaitSocket = (count: number) =>
+        Story.do(`await socket ${count}`, (state) =>
+          state
+            .host(box)
+            .awaitSocket(count - 1)
+            .pipe(Effect.asVoid),
+        );
+
+      return Story.make({ name: "retry-while-opening", hosts: [box] })(
+        // The socket needs 2 s to open; the user retries 1.5 s in.
+        Connection.setEndpoint(box, { socketOpenDelay: "2 seconds" }),
+        Story.Client.registerBearer(box),
+        awaitSocket(1),
+        Story.advance("1500 millis"),
+        Story.Client.retryNow(box),
+        Connection.stepUntil(box, { step: "100 millis", maxSteps: 8, connected: true }),
+        Story.Client.expectConnected(box, { generation: 1 }),
+        Connection.expectTransport(box, { socketCount: 1 }),
+
+        // That session answered the retry, so a later loss backs off like any first loss.
+        Connection.setEndpoint(box, { socketOpenDelay: null }),
+        holdSocketOpen(true),
+        Story.Host.dropSockets(box),
+        Story.Client.awaitPhase(box, "backoff"),
+
+        // The next attempt's socket never opens. The retry waits for that attempt's own
+        // deadline (15 s to open), then dials again with no backoff in between.
+        Story.advance("250 millis"),
+        awaitSocket(2),
+        holdSocketOpen(false),
+        Story.advance("1 second"),
+        Story.Client.retryNow(box),
+        Story.advance("13 seconds"),
+        Connection.expectState(box, { phase: "connecting" }),
+        Connection.expectTransport(box, { socketCount: 2 }),
+        Story.advance("1 second"),
+        Connection.stepUntil(box, { step: "100 millis", maxSteps: 5, connected: true }),
+        Story.Client.expectConnected(box, { generation: 2 }),
+        Connection.expectTransport(box, { socketCount: 3 }),
+      );
+    },
+  );
+
+  it.effect(
+    "times out the setup of an SSH environment that adopts the connection a long wake started",
+    () => {
+      const tunnelUrl = "http://127.0.0.1:41773";
+      const box = Story.Host.define("env-ssh-adopted-setup", {
+        label: "SSH Box",
+        httpBaseUrl: tunnelUrl,
+      });
+      const connectionId = "ssh:adopted-setup";
+      const sshTarget = {
+        alias: "devbox",
+        hostname: "devbox.example.test",
+        username: "dev",
+        port: null,
+      };
+
+      return Story.make({ name: "ssh-adopted-setup-timeout", hosts: [box] })(
+        Story.do("the desktop opens the SSH tunnel on request", (state) => {
+          state.platform.ssh.setPrepareHandler((input) =>
+            Effect.succeed({
+              bootstrap: {
+                target: input.target,
+                httpBaseUrl: tunnelUrl,
+                wsBaseUrl: tunnelUrl.replace("http", "ws"),
+                pairingToken: null,
+              },
+              bearerToken: input.bearerToken ?? "ssh-token",
+            }),
+          );
+        }),
+        Story.Client.register(
+          `ssh ${box.environmentId}`,
+          new SshConnectionRegistration({
+            target: new SshConnectionTarget({
+              environmentId: box.environmentId,
+              label: "SSH Box",
+              connectionId,
+            }),
+            profile: new SshConnectionProfile({
+              connectionId,
+              environmentId: box.environmentId,
+              label: "SSH Box",
+              target: sshTarget,
+            }),
+            credential: new BearerConnectionCredential({ token: "ssh-token" }),
+          }),
+        ),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+
+        // After the wake the old socket is silent. The new one opens and answers pings, but
+        // its config never arrives.
+        Story.do("new sockets never get their config", (state) =>
+          Effect.gen(function* () {
+            state.host(box).setDeferInitialConfig(yield* Deferred.make<void>());
+          }),
+        ),
+        Story.Host.setProbeBehavior(box, { mode: "silent" }),
+        Story.Network.wakeup("application-active-long"),
+        Story.advance("3 seconds"),
+        Connection.expectState(box, { phase: "connecting" }),
+
+        // 15 s of setup and 75 s for the route that reached synchronizing, then the retry.
+        Story.advance("60 seconds"),
+        Story.advance("32 seconds"),
+        Connection.expectState(box, { failure: { reason: "timeout" }, minAttempt: 2 }),
       );
     },
   );

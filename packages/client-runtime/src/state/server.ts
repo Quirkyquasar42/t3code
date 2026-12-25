@@ -444,7 +444,7 @@ export function validateServerUpdateReadyEvent(
 }
 
 /**
- * The sleep before each nudge is the pacer: a connection that fails instantly
+ * The wait before each nudge is the pacer: a connection that fails instantly
  * re-enters backoff immediately and would otherwise spin a tight retry loop.
  *
  * Callers fork this as a child of the update command so it is interrupted as
@@ -462,14 +462,15 @@ export function nudgeReconnectDuringUpdateRestart(input: {
   readonly interval?: Duration.Duration;
 }): Effect.Effect<void> {
   return input.stateChanges.pipe(
+    // Only a state that lasted through the wait is nudged. The environment can reconnect
+    // during it, and a retry then would probe or restart the new session.
+    Stream.debounce(input.interval ?? Duration.seconds(1)),
     Stream.filter(
       (state) =>
         state.phase === "backoff" ||
         (state.phase === "blocked" && state.lastFailure?.reason === "authentication"),
     ),
-    Stream.runForEach(() =>
-      Effect.sleep(input.interval ?? Duration.seconds(1)).pipe(Effect.andThen(input.retryNow)),
-    ),
+    Stream.runForEach(() => input.retryNow),
     Effect.timeoutOption(SERVER_UPDATE_RESUME_TIMEOUT),
     Effect.ignore,
   );

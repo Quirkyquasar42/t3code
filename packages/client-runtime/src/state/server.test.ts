@@ -5,16 +5,17 @@ import { UsageDay, type UsageSummary } from "@t3tools/contracts/usage";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
-import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as Socket from "effect/socket/Socket";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   diagnosticsHistorySinceTimestamp,
@@ -89,24 +90,81 @@ describe("update restart reconnect nudges", () => {
   it.effect("retries rejected credentials only while the update restart is in progress", () =>
     Effect.gen(function* () {
       const retries = yield* Ref.make(0);
-
-      yield* nudgeReconnectDuringUpdateRestart({
-        stateChanges: Stream.fromIterable([
-          { phase: "blocked", lastFailure: { reason: "permission" } },
-          {
-            phase: "blocked",
-            lastFailure: {
-              reason: "authentication",
-              detail: "The environment credential is invalid.",
-            },
-          },
-          { phase: "blocked", lastFailure: { reason: "configuration" } },
-        ]),
+      const state = yield* SubscriptionRef.make<{
+        readonly phase: string;
+        readonly lastFailure?: { readonly reason: string; readonly detail?: string } | null;
+      }>({ phase: "blocked", lastFailure: { reason: "permission" } });
+      const nudges = yield* nudgeReconnectDuringUpdateRestart({
+        stateChanges: SubscriptionRef.changes(state),
         retryNow: Ref.update(retries, (count) => count + 1),
-        interval: Duration.zero,
-      });
+      }).pipe(Effect.forkChild);
 
+      yield* TestClock.adjust("1 second");
+      expect(yield* Ref.get(retries)).toBe(0);
+
+      yield* SubscriptionRef.set(state, {
+        phase: "blocked",
+        lastFailure: {
+          reason: "authentication",
+          detail: "The environment credential is invalid.",
+        },
+      });
+      yield* TestClock.adjust("1 second");
       expect(yield* Ref.get(retries)).toBe(1);
+
+      yield* SubscriptionRef.set(state, {
+        phase: "blocked",
+        lastFailure: { reason: "configuration" },
+      });
+      yield* TestClock.adjust("1 second");
+      expect(yield* Ref.get(retries)).toBe(1);
+      yield* Fiber.interrupt(nudges);
+    }),
+  );
+
+  it.effect("leaves an environment alone once it has left backoff during the wait", () =>
+    Effect.gen(function* () {
+      const retries = yield* Ref.make(0);
+      const state = yield* SubscriptionRef.make<{
+        readonly phase: string;
+        readonly lastFailure?: { readonly reason: string } | null;
+      }>({ phase: "backoff" });
+      const nudges = yield* nudgeReconnectDuringUpdateRestart({
+        stateChanges: SubscriptionRef.changes(state),
+        retryNow: Ref.update(retries, (count) => count + 1),
+      }).pipe(Effect.forkChild);
+
+      // The first loss of a session retries after a quarter second, well inside the wait.
+      yield* TestClock.adjust("300 millis");
+      yield* SubscriptionRef.set(state, { phase: "connecting" });
+      yield* SubscriptionRef.set(state, { phase: "connected" });
+      yield* TestClock.adjust("1 second");
+      expect(yield* Ref.get(retries)).toBe(0);
+
+      // Rejected credentials that turned into another refusal are not retried either.
+      yield* SubscriptionRef.set(state, {
+        phase: "blocked",
+        lastFailure: { reason: "authentication" },
+      });
+      yield* TestClock.adjust("300 millis");
+      yield* SubscriptionRef.set(state, {
+        phase: "blocked",
+        lastFailure: { reason: "permission" },
+      });
+      yield* TestClock.adjust("1 second");
+      expect(yield* Ref.get(retries)).toBe(0);
+
+      // An environment that stays in backoff is nudged once a second, each time it fails again.
+      yield* SubscriptionRef.set(state, { phase: "backoff" });
+      yield* TestClock.adjust("1 second");
+      expect(yield* Ref.get(retries)).toBe(1);
+      yield* SubscriptionRef.set(state, { phase: "connecting" });
+      yield* SubscriptionRef.set(state, { phase: "backoff", lastFailure: { reason: "transport" } });
+      yield* TestClock.adjust("900 millis");
+      expect(yield* Ref.get(retries)).toBe(1);
+      yield* TestClock.adjust("100 millis");
+      expect(yield* Ref.get(retries)).toBe(2);
+      yield* Fiber.interrupt(nudges);
     }),
   );
 });

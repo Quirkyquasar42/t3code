@@ -237,8 +237,16 @@ export interface EnvironmentSupervisorOptions {
   readonly rememberConnectedRoute?: (routeId: string) => Effect.Effect<void>;
 }
 
-function retryDelayMs(failureCount: number, random: number): number {
-  const ceiling = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** (failureCount + 1));
+// A connect this device refused costs one local call and puts nothing on the network, and a VPN
+// client that keeps its adapter between connections raises no network change when it is back.
+const LOCAL_REFUSAL_RETRY_MAX_DELAY_MS = 30_000;
+
+function retryDelayMs(
+  failureCount: number,
+  random: number,
+  maxDelayMs = RETRY_MAX_DELAY_MS,
+): number {
+  const ceiling = Math.min(maxDelayMs, RETRY_BASE_DELAY_MS * 2 ** (failureCount + 1));
   return Math.round(ceiling / 2 + (ceiling / 2) * random);
 }
 
@@ -1109,6 +1117,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   };
 
   let wokeDuringSetup = false;
+  // The host answered a fresh request while a session's socket stayed silent, so the next
+  // attempt dials even while the network reports offline.
+  let hostAnsweredSilentSocket = false;
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* (ignoreOffline: boolean) {
     // A primary attempt keeps running through an offline report, so the
     // network returning restarts it in case it stalled meanwhile.
@@ -1118,13 +1129,21 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       switch (next._tag) {
         case "DisconnectRequested":
           return false;
-        case "RetryRequested":
-          // Once the loop has taken this retry's flag, the running attempt is
-          // the one the retry asked for.
-          if (yield* Ref.get(resetRetryState)) {
+        case "RetryRequested": {
+          // Once the loop has taken this retry's flag, the running attempt is the one the
+          // retry asked for. So is one past preparing: it is talking to the host, and starting
+          // over on every press would keep a slow host from ever connecting. Its flag stays
+          // set, so the loop dials again at once if it fails.
+          const stage = (yield* SubscriptionRef.get(state)).stage;
+          if (
+            (yield* Ref.get(resetRetryState)) &&
+            stage !== "opening" &&
+            stage !== "synchronizing"
+          ) {
             return false;
           }
           break;
+        }
         case "NetworkChanged":
           if (target._tag !== "PrimaryConnectionTarget") {
             if (next.network === "offline" && !ignoreOffline) {
@@ -1251,6 +1270,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const isForegroundProbe = (next: ConnectedLeaseSignal) =>
     next._tag === "Wakeup" && next.reason === "application-active";
 
+  const healthCheckUnanswered = () =>
+    new ConnectionTransientError({
+      reason: "timeout",
+      ...translatableDetail(
+        msg`${{ host: target.label }} did not respond to a connection health check.`,
+      ),
+    });
+
   // Ends "silent" when the host answers a fresh request while the socket
   // delivers nothing, as when iOS kills a suspended socket without a close
   // event, and "alive" once the socket delivers a frame. A slow or
@@ -1350,7 +1377,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       if (probeTimeout === undefined) {
         continue;
       }
-      yield* Ref.set(probeUnanswered, true);
+      // Only a probe that a wake, a retry or an offline report asked for starts the ladder
+      // over when it fails. One the session started itself is a lost session like any other,
+      // so a host whose sessions keep stalling backs off.
+      yield* Ref.set(probeUnanswered, next._tag !== "RequestUnanswered");
       // Scoped to the attempt, so a monitor that ends the attempt does not wait
       // the second a dead socket takes to acknowledge the probe's interrupt.
       let probe = yield* Effect.forkScoped(lease.session.probe);
@@ -1440,12 +1470,16 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             replacementDue = undefined;
           }
           yield* cancelLosingReplacement;
-          // A frame shows the socket still works, so its probe gets the usual resume time.
-          if (longResume) {
-            const aliveDeadline =
-              longResumeStartedAt + Duration.toNanosUnsafe(QUICK_CONNECTION_PROBE_TIMEOUT);
-            if (aliveDeadline > deadline) deadline = aliveDeadline;
-          }
+          // A frame shows the socket still works, so its probe gets the usual time for its
+          // route, also when a retry or an offline report asked for a quick answer.
+          const aliveDeadline =
+            longResumeStartedAt +
+            Duration.toNanosUnsafe(
+              longResume || answersQuickly(routeKind)
+                ? QUICK_CONNECTION_PROBE_TIMEOUT
+                : CONNECTION_PROBE_TIMEOUT,
+            );
+          if (aliveDeadline > deadline) deadline = aliveDeadline;
           if (recheck) yield* startSilentSocketCheck;
           continue;
         }
@@ -1453,7 +1487,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           // The host is reachable, so replace the socket at once, even while
           // the network reports offline.
           yield* stopSilentSocketCheck;
-          return true;
+          if (yield* Ref.get(probeUnanswered)) return true;
+          hostAnsweredSilentSocket = true;
+          return yield* healthCheckUnanswered();
         }
         if (probeEvent._tag === "TimedOut") {
           if (toleratesMiss) {
@@ -1467,12 +1503,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           // A long suspension leaves the socket suspect even when the network
           // reports offline, so it is replaced like a silent one.
           if (longResume) return true;
-          return yield* new ConnectionTransientError({
-            reason: "timeout",
-            ...translatableDetail(
-              msg`${{ host: target.label }} did not respond to a connection health check.`,
-            ),
-          });
+          return yield* healthCheckUnanswered();
         }
         if (probeEvent._tag === "ProbeCompleted") {
           if (silentSocket) yield* Fiber.interrupt(silentSocket);
@@ -1492,6 +1523,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         resuming ||= isResume(probeEvent.signal);
         const signalTimeout = probeTimeoutFor(probeEvent.signal, routeKind);
         if (signalTimeout !== undefined) {
+          yield* Ref.set(probeUnanswered, true);
           // A retry or network signal wants a definite answer, even when its
           // own deadline lands after the foreground one.
           if (!isForegroundProbe(probeEvent.signal)) toleratesMiss = false;
@@ -1570,7 +1602,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         const setup = Duration.toNanosUnsafe(Duration.times(establishmentTimeout, routes.length));
         // The desktop bounds SSH preparation, which may download a server
         // release, so for SSH-only entries the clock stops while preparing.
-        const pausesWhilePreparing = routes.every((route) => connectionRouteKind(route) === "ssh");
+        // An adopted replacement publishes no stage, so its clock never stops.
+        const pausesWhilePreparing =
+          adopting === undefined && routes.every((route) => connectionRouteKind(route) === "ssh");
         const preparing = (expected: boolean) =>
           SubscriptionRef.changes(state).pipe(
             Stream.filter((current) => (current.stage === "preparing") === expected),
@@ -1655,7 +1689,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           id !== activeRouteId && routes.some((route) => connectionRouteId(route.target) === id),
       ),
     );
-    const connectedAt = yield* Clock.currentTimeMillis;
+    // Elapsed time, not the time of day: a clock correction after a resume must not make a
+    // seconds-long session look stable, or a long one look short.
+    const connectedAt = yield* Clock.monotonicTimeNanos;
+    // This session answers a retry that was left for its attempt to finish.
+    yield* Ref.set(resetRetryState, false);
     generation = nextGeneration;
     yield* Ref.set(activeLease, Option.some(connectedLease));
     yield* setLease(prepared, Option.some(connectedLease.prepared));
@@ -1700,7 +1738,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         })),
       ),
     ).pipe(Effect.exit);
-    const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
+    const connectedForMs = Number(((yield* Clock.monotonicTimeNanos) - connectedAt) / 1_000_000n);
     const stable = connectedForMs >= BACKOFF_RESET_AFTER_MS;
     if (Exit.isSuccess(connectedExit)) {
       return {
@@ -1757,12 +1795,22 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   });
 
-  const waitForSignal = dropReplacement.pipe(
-    Effect.andThen(Queue.take(signals)),
-    Effect.repeat({ while: (next) => next._tag === "BetterRouteAvailable" }),
-    Effect.map(
-      (next) => next._tag === "Wakeup" && ConnectionWakeups.resetsRetryBackoff(next.reason),
-    ),
+  const waitForSignalPast = (passedOver: (next: SupervisorSignal) => boolean) =>
+    dropReplacement.pipe(
+      Effect.andThen(Queue.take(signals)),
+      Effect.repeat({ while: passedOver }),
+      Effect.map(
+        (next) => next._tag === "Wakeup" && ConnectionWakeups.resetsRetryBackoff(next.reason),
+      ),
+    );
+  const waitForSignal = waitForSignalPast((next) => next._tag === "BetterRouteAvailable");
+  // Dialing an SSH environment that needs a password opens the prompt again. After the user
+  // cancelled it or let it time out, only their return or their retry may do that; a VPN
+  // adapter that flaps raises a network change every 30 seconds.
+  const waitForSignalAfterUnansweredPrompt = waitForSignalPast(
+    (next) =>
+      next._tag === "BetterRouteAvailable" ||
+      (next._tag === "Wakeup" && next.reason === "network-changed"),
   );
 
   const run = Effect.fnUntraced(function* () {
@@ -1835,7 +1883,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             : close.pipe(Effect.forkDetach({ uninterruptible: true }), Effect.asVoid);
         },
       );
-      replacing = false;
+      replacing = hostAnsweredSilentSocket;
+      hostAnsweredSilentSocket = false;
       const failedProbe = yield* Ref.getAndSet(probeUnanswered, false);
       if (outcome.established) {
         // A session came up, so no earlier failure describes the connection.
@@ -1860,6 +1909,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       if (!outcome.established) {
         latestFailure = error;
       }
+      // A retry asked for while this attempt was past preparing was left for it to answer.
+      // It failed instead, so the loop top takes the retry and dials again at once.
+      if (yield* Ref.get(resetRetryState)) {
+        continue;
+      }
       if (error._tag === "ConnectionBlockedError") {
         const blockedIntent = yield* Ref.get(intent);
         yield* setState({
@@ -1873,7 +1927,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           retryAt: null,
           refusedRouteIds: NO_REFUSED_ROUTES,
         });
-        const applicationActivated = yield* waitForSignal;
+        const applicationActivated = yield* target._tag === "SshConnectionTarget" &&
+        error.reason === "authentication"
+          ? waitForSignalAfterUnansweredPrompt
+          : waitForSignal;
         if (applicationActivated) {
           resetRetryLadder();
         }
@@ -1912,7 +1969,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 APPROVAL_PENDING_RETRY_DELAY_MS,
                 retryDelayMs(backoffFailures - 1, yield* Random.next),
               )
-            : retryDelayMs(retryAfterWake ? 0 : backoffFailures - 1, yield* Random.next);
+            : retryDelayMs(
+                retryAfterWake ? 0 : backoffFailures - 1,
+                yield* Random.next,
+                error.failureCause === "mesh_disconnected" ||
+                  error.failureCause === "device_blocked"
+                  ? LOCAL_REFUSAL_RETRY_MAX_DELAY_MS
+                  : RETRY_MAX_DELAY_MS,
+              );
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,
         failureCount,
