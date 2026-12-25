@@ -98,6 +98,14 @@ export const isBenchmarkingAddressHost = (host: string): boolean => {
   return parts !== null && parts[0] === 198 && parts[1]! >= 18 && parts[1]! <= 19;
 };
 
+/** A tunnel adapter has no link-layer address: VPN and mesh clients such as Cloudflare One or WireGuard. */
+export const isTunnelInterfaceAddress = (entry: { readonly mac?: string }): boolean =>
+  entry.mac === "00:00:00:00:00:00";
+
+/** The Cloudflare One Client's adapter on Windows and Linux. macOS names it utunN. */
+export const isCloudflareOneInterfaceName = (name: string): boolean =>
+  /^CloudflareWARP$/iu.test(name);
+
 export const isPrivateNetworkHost = (host: string): boolean => {
   const normalized = normalizeHostname(host);
   if (

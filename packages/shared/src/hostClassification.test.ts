@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { isPublicFaviconHost } from "./hostClassification.ts";
+import {
+  isCloudflareOneInterfaceName,
+  isPublicFaviconHost,
+  isTunnelInterfaceAddress,
+} from "./hostClassification.ts";
 
 describe("isPublicFaviconHost", () => {
   it("treats public hosts as public", () => {
@@ -56,6 +60,31 @@ describe("isPublicFaviconHost", () => {
       "AIR.TAILE8BEA7.TS.NET",
     ]) {
       expect(isPublicFaviconHost(host), host).toBe(false);
+    }
+  });
+});
+
+describe("isTunnelInterfaceAddress", () => {
+  it("accepts only the all-zero MAC of an adapter without a link layer", () => {
+    expect(isTunnelInterfaceAddress({ mac: "00:00:00:00:00:00" })).toBe(true);
+    expect(isTunnelInterfaceAddress({ mac: "00:15:5d:00:00:01" })).toBe(false);
+    expect(isTunnelInterfaceAddress({})).toBe(false);
+  });
+});
+
+describe("isCloudflareOneInterfaceName", () => {
+  it("matches the whole adapter name in any case", () => {
+    for (const name of ["CloudflareWARP", "cloudflarewarp"]) {
+      expect(isCloudflareOneInterfaceName(name), name).toBe(true);
+    }
+    for (const name of [
+      "CloudflareWARP 2",
+      "vEthernet (CloudflareWARP)",
+      "utun4",
+      "Tailscale",
+      "",
+    ]) {
+      expect(isCloudflareOneInterfaceName(name), name).toBe(false);
     }
   });
 });

@@ -19,6 +19,7 @@ import {
   type ServerConfig,
   ServerConfigProviderStatusDeltasPayload,
   ServerConfigStreamEvent,
+  ServerDirectEndpoint,
   ServerProvider,
   serverConfigSnapshotDigest,
   serverConfigSnapshotUnchangedEvent,
@@ -377,6 +378,16 @@ describe("server config forward compatibility", () => {
       },
     });
     expect(Schema.decodeSync(codec)(Schema.encodeSync(codec)(decoded))).toEqual(decoded);
+  });
+});
+
+describe("ServerDirectEndpoint", () => {
+  const decode = Schema.decodeUnknownSync(ServerDirectEndpoint);
+
+  it("keeps the VPN flag, which older servers omit", () => {
+    const endpoint = { kind: "lan", httpBaseUrl: "http://10.88.99.2:3773/" };
+    expect(decode({ ...endpoint, vpn: true })).toStrictEqual({ ...endpoint, vpn: true });
+    expect(decode(endpoint)).toStrictEqual(endpoint);
   });
 });
 
