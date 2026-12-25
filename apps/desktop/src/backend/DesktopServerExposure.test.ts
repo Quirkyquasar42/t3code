@@ -327,6 +327,61 @@ describe("DesktopServerExposure", () => {
     ),
   );
 
+  it.effect("offers a mesh adapter listed before the Wi-Fi as a VPN address, not as the LAN", () =>
+    withHarness(
+      {
+        CloudflareWARP: [
+          { address: "10.88.99.9", family: "IPv4", internal: false, mac: "00:00:00:00:00:00" },
+        ],
+        "Wi-Fi": [
+          { address: "192.168.1.10", family: "IPv4", internal: false, mac: "3c:21:9c:01:02:03" },
+        ],
+      },
+      Effect.gen(function* () {
+        const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+        yield* serverExposure.configureFromSettings({ port: 4173 });
+
+        const change = yield* serverExposure.setMode("network-accessible");
+        assert.equal(change.state.advertisedHost, "192.168.1.10");
+        assert.deepEqual(
+          (yield* serverExposure.getAdvertisedEndpoints).map((endpoint) => [
+            endpoint.label,
+            endpoint.httpBaseUrl,
+          ]),
+          [
+            ["This machine", "http://127.0.0.1:4173/"],
+            ["Local network", "http://192.168.1.10:4173/"],
+            ["VPN IP", "http://10.88.99.9:4173/"],
+          ],
+        );
+      }),
+    ),
+  );
+
+  it.effect("keeps a host reachable only over its mesh adapter network-accessible", () =>
+    withHarness(
+      { CloudflareWARP: [{ address: "10.88.99.9", family: "IPv4", internal: false }] },
+      Effect.gen(function* () {
+        const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+        yield* serverExposure.configureFromSettings({ port: 4173 });
+
+        const change = yield* serverExposure.setMode("network-accessible");
+        assert.equal(change.state.mode, "network-accessible");
+        assert.equal(change.state.endpointUrl, null);
+        assert.deepEqual(
+          (yield* serverExposure.getAdvertisedEndpoints).map((endpoint) => [
+            endpoint.reachability,
+            endpoint.httpBaseUrl,
+          ]),
+          [
+            ["loopback", "http://127.0.0.1:4173/"],
+            ["private-network", "http://10.88.99.9:4173/"],
+          ],
+        );
+      }),
+    ),
+  );
+
   it.effect("advertises the current LAN address after the network changes", () => {
     const networkInterfaces: Record<
       string,

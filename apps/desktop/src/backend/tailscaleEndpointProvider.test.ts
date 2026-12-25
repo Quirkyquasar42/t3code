@@ -60,6 +60,41 @@ describe("tailscale endpoint provider", () => {
       }).pipe(Effect.provide(layerUnusedTailscaleExternalServices)),
   );
 
+  it.effect("offers private addresses on tunnel adapters as VPN endpoints beside Tailscale", () =>
+    Effect.gen(function* () {
+      const tunnel = (address: string) => [
+        { address, family: "IPv4", internal: false, mac: "00:00:00:00:00:00" },
+      ];
+      const endpoints = yield* resolveTailscaleAdvertisedEndpoints({
+        port: 3773,
+        networkInterfaces: {
+          // The name is enough: Windows may report a MAC for the adapter.
+          CloudflareWARP: [
+            { address: "10.88.99.9", family: "IPv4", internal: false, mac: "02:50:41:00:00:01" },
+            { address: "100.96.0.7", family: "IPv4", internal: false, mac: "02:50:41:00:00:01" },
+          ],
+          wg0: tunnel("10.8.0.2"),
+          Mihomo: tunnel("198.18.0.1"),
+          down0: tunnel("169.254.3.4"),
+          "Wi-Fi": [
+            { address: "192.168.1.10", family: "IPv4", internal: false, mac: "3c:21:9c:01:02:03" },
+          ],
+          tailscale0: tunnel("100.74.126.34"),
+        },
+        statusJson: `{"Self":{"TailscaleIPs":["100.74.126.34"]}}`,
+      });
+      assert.deepEqual(
+        endpoints.map((endpoint) => [endpoint.label, endpoint.httpBaseUrl]),
+        [
+          ["VPN IP", "http://10.88.99.9:3773/"],
+          ["VPN IP", "http://100.96.0.7:3773/"],
+          ["VPN IP", "http://10.8.0.2:3773/"],
+          ["Tailscale IP", "http://100.74.126.34:3773/"],
+        ],
+      );
+    }).pipe(Effect.provide(layerUnusedTailscaleExternalServices)),
+  );
+
   it.effect("offers Tailscale HTTPS only when Serve reaches this desktop's backend", () =>
     Effect.gen(function* () {
       const magicDnsStatus = (servedEnvironmentId: string) =>

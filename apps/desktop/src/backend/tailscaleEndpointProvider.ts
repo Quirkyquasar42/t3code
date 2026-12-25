@@ -1,4 +1,10 @@
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
+import {
+  isBenchmarkingAddressHost,
+  isCloudflareOneInterfaceName,
+  isPrivateNetworkHost,
+  isTunnelInterfaceAddress,
+} from "@t3tools/shared/hostClassification";
 import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import type {
   AdvertisedEndpoint,
@@ -18,7 +24,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import type { NetworkInterfaces } from "./DesktopNetworkInterfaces.ts";
+import type { DesktopNetworkInterfaceInfo, NetworkInterfaces } from "./DesktopNetworkInterfaces.ts";
 
 const TAILSCALE_ENDPOINT_PROVIDER: AdvertisedEndpointProvider = {
   id: "tailscale",
@@ -50,6 +56,32 @@ function isTailscaleInterface(
   );
 }
 
+export const isTunnelInterface = (
+  name: string,
+  addresses: readonly DesktopNetworkInterfaceInfo[],
+): boolean => isCloudflareOneInterfaceName(name) || addresses.some(isTunnelInterfaceAddress);
+
+/** Private IPv4 addresses that only peers on the same VPN or mesh reach, without Tailscale's CGNAT range. */
+export const vpnTunnelIpv4Addresses = (networkInterfaces: NetworkInterfaces): ReadonlySet<string> =>
+  new Set(
+    Object.entries(networkInterfaces).flatMap(([name, addresses]) =>
+      addresses && isTunnelInterface(name, addresses)
+        ? addresses
+            .filter(
+              ({ address, family, internal }) =>
+                !internal &&
+                family === "IPv4" &&
+                isPrivateNetworkHost(address) &&
+                !address.startsWith("127.") &&
+                !address.startsWith("169.254.") &&
+                !isBenchmarkingAddressHost(address) &&
+                !isTailscaleIpv4Address(address),
+            )
+            .map(({ address }) => address)
+        : [],
+    ),
+  );
+
 function resolveTailscaleIpAdvertisedEndpoints(input: {
   readonly port: number;
   readonly networkInterfaces: NetworkInterfaces;
@@ -70,6 +102,8 @@ function resolveTailscaleIpAdvertisedEndpoints(input: {
       ([name, addresses]) => addresses !== undefined && isTailscaleInterface(name, addresses),
     );
 
+  const vpnTunnelAddresses = vpnTunnelIpv4Addresses(input.networkInterfaces);
+
   for (const [interfaceName, interfaceAddresses] of interfaces) {
     if (!interfaceAddresses) continue;
     const onTailscaleInterface = isTailscaleInterface(interfaceName, interfaceAddresses);
@@ -77,11 +111,13 @@ function resolveTailscaleIpAdvertisedEndpoints(input: {
     for (const address of interfaceAddresses) {
       if (address.internal) continue;
       if (address.family !== "IPv4") continue;
-      if (!isTailscaleIpv4Address(address.address)) continue;
+      const isPrivateVpnAddress = vpnTunnelAddresses.has(address.address);
+      if (!isPrivateVpnAddress && !isTailscaleIpv4Address(address.address)) continue;
       if (seen.has(address.address)) continue;
       const isTailscaleAddress =
         onTailscaleInterface || tailnetIpv4Addresses.includes(address.address);
-      if (!isTailscaleAddress && hostRunsTailscale) continue;
+      const isKnownVpnAddress = isPrivateVpnAddress || isCloudflareOneInterfaceName(interfaceName);
+      if (!isTailscaleAddress && !isKnownVpnAddress && hostRunsTailscale) continue;
       seen.add(address.address);
 
       const httpBaseUrl = `http://${address.address}:${input.port}`;

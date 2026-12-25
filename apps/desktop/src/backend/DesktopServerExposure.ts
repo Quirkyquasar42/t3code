@@ -29,7 +29,11 @@ import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopNetworkInterfaces from "./DesktopNetworkInterfaces.ts";
-import { resolveTailscaleAdvertisedEndpoints } from "./tailscaleEndpointProvider.ts";
+import {
+  isTunnelInterface,
+  resolveTailscaleAdvertisedEndpoints,
+  vpnTunnelIpv4Addresses,
+} from "./tailscaleEndpointProvider.ts";
 
 const TAILSCALE_STATUS_CACHE_TTL = Duration.seconds(60);
 
@@ -80,8 +84,12 @@ const HOST_ONLY_INTERFACE =
   /^(bridge\d|utun|ipsec|ppp|tun|tap|wg|docker|br-[0-9a-f]{12}$|veth|virbr|vmnet|vboxnet|VirtualBox|VMware)/;
 
 // Hyper-V external switches also use vEthernet and can carry the host's LAN address.
-const isHostOnlyInterface = (name: string): boolean =>
+const isHostOnlyInterface = (
+  name: string,
+  addresses: readonly DesktopNetworkInterfaces.DesktopNetworkInterfaceInfo[],
+): boolean =>
   HOST_ONLY_INTERFACE.test(name) ||
+  isTunnelInterface(name, addresses) ||
   name === "vEthernet (Default Switch)" ||
   name === "vEthernet (WSL)" ||
   name === "vEthernet (WSL (Hyper-V firewall))";
@@ -103,18 +111,27 @@ const resolveLanAdvertisedHost = (
     return normalizedExplicitHost;
   }
 
-  const lanAddresses = Object.entries(networkInterfaces).flatMap(([name, addresses]) =>
-    (addresses ?? [])
+  // These are offered as "VPN IP" endpoints: a device on the same Wi-Fi cannot open them.
+  const vpnAddresses = vpnTunnelIpv4Addresses(networkInterfaces);
+  const lanAddresses = Object.entries(networkInterfaces).flatMap(([name, addresses = []]) =>
+    addresses
       .filter(
         (address) =>
-          !address.internal && address.family === "IPv4" && isUsableLanIpv4Address(address.address),
+          !address.internal &&
+          address.family === "IPv4" &&
+          isUsableLanIpv4Address(address.address) &&
+          !vpnAddresses.has(address.address),
       )
-      .map((address) => ({ name, address: address.address })),
+      .map((address) => ({
+        name,
+        address: address.address,
+        hostOnly: isHostOnlyInterface(name, addresses),
+      })),
   );
   // An isolated `br-*` bridge can be listed before the NIC, so `br-*` is the last real choice.
   const preferred =
-    lanAddresses.find(({ name }) => !isHostOnlyInterface(name) && !name.startsWith("br-")) ??
-    lanAddresses.find(({ name }) => !isHostOnlyInterface(name)) ??
+    lanAddresses.find(({ name, hostOnly }) => !hostOnly && !name.startsWith("br-")) ??
+    lanAddresses.find(({ hostOnly }) => !hostOnly) ??
     lanAddresses[0];
   return preferred?.address ?? null;
 };
@@ -390,6 +407,7 @@ function resolveRuntimeState(input: {
   const unavailable =
     input.requestedMode === "network-accessible" &&
     exposure.endpointUrl === null &&
+    vpnTunnelIpv4Addresses(input.networkInterfaces).size === 0 &&
     !Object.values(input.networkInterfaces).some((addresses) =>
       addresses?.some(
         (address) =>

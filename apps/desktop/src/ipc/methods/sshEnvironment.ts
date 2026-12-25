@@ -24,6 +24,7 @@ import {
   DesktopSshHttpBaseUrlInputSchema,
   DesktopSshPasswordPromptCancelledType,
   DesktopSshPasswordPromptResolutionInputSchema,
+  formatSshAuthCancelled,
 } from "@t3tools/contracts/ipc";
 import { SshHttpBridgeError } from "@t3tools/ssh/errors";
 import { resolveLoopbackSshHttpBaseUrl } from "@t3tools/ssh/tunnel";
@@ -54,6 +55,7 @@ const isEnvironmentScopeRequiredError = Schema.is(EnvironmentScopeRequiredError)
 const isRemoteEnvironmentAuthUndeclaredStatusError = Schema.is(
   RemoteEnvironmentAuthUndeclaredStatusError,
 );
+const isSshPromptTimedOutError = Schema.is(DesktopSshPasswordPrompts.DesktopSshPromptTimedOutError);
 const isSshHttpBridgeError = Schema.is(SshHttpBridgeError);
 
 function readSshHttpStatus(cause: DesktopSshEnvironmentRequestCause): number | null {
@@ -157,7 +159,11 @@ export const ensureSshEnvironment = DesktopIpc.makeIpcMethod({
       Effect.catchIf(DesktopSshEnvironment.isDesktopSshPasswordPromptCancellation, (error) =>
         Effect.succeed({
           type: DesktopSshPasswordPromptCancelledType,
-          message: error.message,
+          // Every way a prompt ends unanswered has to stop automatic retries, or it opens again.
+          message: formatSshAuthCancelled(
+            isSshPromptTimedOutError(error.cause) ? "timeout" : "user",
+            error.message,
+          ),
         }),
       ),
     );

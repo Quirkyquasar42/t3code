@@ -1,14 +1,20 @@
-import type {
-  DesktopDiscoveredSshHost,
-  DesktopSshEnvironmentBootstrap,
-  DesktopSshEnvironmentTarget,
-  DesktopSshEnvironmentEnsureOptions,
+import {
+  DESKTOP_SSH_CONNECT_FAILURE_KINDS,
+  formatSshConnectFailure,
+  type DesktopCloudflareOneStatus,
+  type DesktopDiscoveredSshHost,
+  type DesktopSshConnectFailureKind,
+  type DesktopSshEnvironmentBootstrap,
+  type DesktopSshEnvironmentTarget,
+  type DesktopSshEnvironmentEnsureOptions,
 } from "@t3tools/contracts/ipc";
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
+import { makeReadCloudflareOneStatus } from "@t3tools/shared/cloudflareOne";
 import * as NetService from "@t3tools/shared/Net";
 import * as SshAuth from "@t3tools/ssh/auth";
 import { resolveSshTarget } from "@t3tools/ssh/command";
 import { discoverSshHosts } from "@t3tools/ssh/config";
+import { classifySshConnectFailure } from "@t3tools/ssh/connectFailure";
 import {
   SshCommandError,
   SshHostDiscoveryError,
@@ -46,7 +52,23 @@ export type DesktopSshEnvironmentRuntimeServices =
   | HttpClient.HttpClient
   | NetService.NetService;
 
+/** An `SshCommandError` whose connection failed before, or outside, any login. */
+export class DesktopSshConnectError extends Schema.TaggedError<DesktopSshConnectError>()(
+  "DesktopSshConnectError",
+  {
+    kind: Schema.Literals(DESKTOP_SSH_CONNECT_FAILURE_KINDS),
+    cloudflareOne: Schema.optionalKey(Schema.Literals(["connected", "not-connected"])),
+    cause: SshCommandError,
+  },
+) {
+  // Clients read the kind back out of the message, all that survives Electron IPC.
+  override get message(): string {
+    return formatSshConnectFailure(this, this.cause.message);
+  }
+}
+
 export type DesktopSshEnvironmentOperationError =
+  | DesktopSshConnectError
   | SshCommandError
   | SshInvalidTargetError
   | SshLaunchError
@@ -171,6 +193,30 @@ function toSshPasswordPromptError(
   return new SshPasswordPromptError({ message, cause });
 }
 
+/** Failures that a disconnected mesh client on this device can explain. */
+const MESH_FAILURE_KINDS: ReadonlySet<DesktopSshConnectFailureKind> = new Set([
+  "blocked-on-device",
+  "unreachable",
+  "timeout",
+]);
+
+const failWithConnectFailure = Effect.fn("desktop.ssh.failWithConnectFailure")(function* <R>(
+  error: SshCommandError,
+  readCloudflareOneStatus: Effect.Effect<DesktopCloudflareOneStatus | undefined, never, R>,
+) {
+  const failure = classifySshConnectFailure(error);
+  if (failure === null) return yield* error;
+  const cloudflareOne = MESH_FAILURE_KINDS.has(failure.kind)
+    ? yield* readCloudflareOneStatus
+    : undefined;
+  yield* Effect.logWarning("ssh.environment.connect.failed", { ...failure, cloudflareOne });
+  return yield* new DesktopSshConnectError({
+    kind: failure.kind,
+    ...(cloudflareOne === undefined ? {} : { cloudflareOne }),
+    cause: error,
+  });
+});
+
 const makePasswordPrompt = (
   prompts: DesktopSshPasswordPrompts.DesktopSshPasswordPrompts["Service"],
 ): SshAuth.SshPasswordPrompt["Service"] => ({
@@ -185,6 +231,7 @@ export const make = Effect.gen(function* () {
   const prompts = yield* DesktopSshPasswordPrompts.DesktopSshPasswordPrompts;
   const runtimeContext = yield* Effect.context<DesktopSshEnvironmentRuntimeServices>();
   const passwordPrompt = SshAuth.SshPasswordPrompt.of(makePasswordPrompt(prompts));
+  const readCloudflareOneStatus = yield* makeReadCloudflareOneStatus;
   const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
   const runSync = Effect.runSyncWith(yield* Effect.context<never>());
   yield* powerMonitor.onSimpleEvent("resume", () => {
@@ -200,7 +247,11 @@ export const make = Effect.gen(function* () {
     }, Effect.provide(runtimeContext)),
     ensureEnvironment: Effect.fn("desktop.ssh.ensureEnvironment")(
       function* (target, ensureOptions) {
-        return yield* manager.ensureEnvironment(target, ensureOptions);
+        return yield* manager.ensureEnvironment(target, ensureOptions).pipe(
+          Effect.catchTags({
+            SshCommandError: (error) => failWithConnectFailure(error, readCloudflareOneStatus),
+          }),
+        );
       },
       Effect.provideService(SshAuth.SshPasswordPrompt, passwordPrompt),
       Effect.provide(runtimeContext),

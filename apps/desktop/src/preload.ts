@@ -141,6 +141,11 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.on(IpcChannels.SYSTEM_RESUME_CHANNEL, handler);
     return () => ipcRenderer.removeListener(IpcChannels.SYSTEM_RESUME_CHANNEL, handler);
   },
+  onNetworkChanged: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on(IpcChannels.NETWORK_CHANGED_CHANNEL, handler);
+    return () => ipcRenderer.removeListener(IpcChannels.NETWORK_CHANGED_CHANNEL, handler);
+  },
   onTrackpadScrollBegin: (listener) => {
     const handler = () => listener();
     ipcRenderer.on(IpcChannels.TRACKPAD_SCROLL_BEGIN_CHANNEL, handler);
