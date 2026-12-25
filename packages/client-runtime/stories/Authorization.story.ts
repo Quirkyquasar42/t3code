@@ -1,9 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 
 import type { StoryStep } from "../testkit/story/Runner.ts";
 import * as Story from "../testkit/story/Story.ts";
 
-const { Auth } = Story;
+const { Auth, Connection } = Story;
 
 describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
   it.effect("enforces address-class authorization timeouts (3s LAN vs 10s tailnet and SSH)", () => {
@@ -651,5 +654,245 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
         }),
       );
     },
+  );
+
+  const replayRefusal = (traceId: string, tag: string, fields: object) =>
+    Response.json(
+      { _tag: tag, code: "auth_invalid", dpopFailureReason: "replay", traceId, ...fields },
+      {
+        status: 401,
+      },
+    );
+
+  it.effect("retries through clock skew by itself and still blocks a revoked session", () => {
+    const box = Story.Host.define("env-clock-skew", {
+      label: "Skewed Box",
+      httpBaseUrl: "https://skewed.example.test",
+      dpopEnabled: true,
+    });
+    return Story.make({
+      name: "clock-skew-recovers",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [box],
+    })(
+      Story.Relay.linkHost(box),
+      Story.Client.registerRelay(box),
+      Story.Client.awaitConnected(box, { minGeneration: 1 }),
+      Auth.saveRelayToken(box, "before-skew"),
+      Auth.rememberCounts(box),
+      Auth.setHostFault(box, { wsTicket: { status: 401, dpopFailureReason: "time_window" } }),
+      Story.Host.dropSockets(box),
+      Story.advance("10 seconds"),
+      Connection.expectState(box, {
+        phase: "backoff",
+        failure: { tag: "ConnectionTransientError", failureCause: "clock_skew" },
+      }),
+      // The refusal judged the proof's time, so the token stays and no retry mints another.
+      Auth.expectDpopCache(box, { relaySameAs: "before-skew" }),
+      Auth.expectCounts(box, { relayConnectsDelta: 0 }),
+
+      Auth.setHostFault(box, { wsTicket: null }),
+      Connection.stepUntil(box, { step: "1 second", maxSteps: 120, connected: true }),
+      Story.Client.expectConnected(box),
+
+      Auth.setHostFault(box, {
+        wsTicket: { status: 401, credentialFailureReason: "session_revoked" },
+      }),
+      Story.Host.dropSockets(box),
+      Connection.stepUntil(box, { step: "1 second", maxSteps: 40, phase: "blocked" }),
+      Connection.expectState(box, {
+        phase: "blocked",
+        failure: { tag: "ConnectionBlockedError", failureCause: "session_revoked" },
+      }),
+    );
+  });
+
+  it.effect("signs a new proof once when the host or relay reports a replayed one", () => {
+    const direct = Story.Host.define("env-replay-direct", {
+      label: "Replay Direct Box",
+      httpBaseUrl: "http://192.168.1.90:3773",
+      dpopEnabled: true,
+    });
+    const relayed = Story.Host.define("env-replay-relay", {
+      label: "Replay Relay Box",
+      httpBaseUrl: "https://replay-relay.example.test",
+      dpopEnabled: true,
+    });
+    const replayTicket = (once: boolean) =>
+      Auth.setHostFault(direct, {
+        wsTicket: { status: 401, dpopFailureReason: "replay", traceId: "trace-replay", once },
+      });
+    const proofsAreUnique = Story.do("every request carried its own proof", (state) => {
+      const proofs = state.host(direct).httpRequests.flatMap(({ headers }) => headers.dpop ?? []);
+      expect(new Set(proofs).size).toBe(proofs.length);
+    });
+    return Story.make({
+      name: "dpop-replay-retries-once",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [direct, relayed],
+    })(
+      Auth.seedDirectDpop(direct, { accessToken: "direct-token", expiresInMs: 600_000 }),
+      Auth.rememberCounts(direct),
+      replayTicket(true),
+      Auth.authorize(direct, { mode: "direct-dpop" }),
+      Auth.expectCounts(direct, { wsTicketFetchesDelta: 2, tokenExchangesDelta: 0 }),
+
+      // A second refusal in a row is not a resent request.
+      Auth.rememberCounts(direct),
+      replayTicket(false),
+      Auth.authorize(direct, {
+        mode: "direct-dpop",
+        expectFailure: {
+          tag: "ConnectionBlockedError",
+          failureCause: "dpop_proof_rejected",
+          traceId: "trace-replay",
+        },
+      }),
+      Auth.expectCounts(direct, { wsTicketFetchesDelta: 2, tokenExchangesDelta: 0 }),
+      Auth.setHostFault(direct, { wsTicket: null }),
+
+      // Renewal: the old token still renews after a copy of the request was handled.
+      Auth.seedDirectDpop(direct, { accessToken: "expired-direct-token", expiresInMs: -1_000 }),
+      Auth.rememberCounts(direct),
+      Story.do("refuse the first renewal as a replay", (state) => {
+        const host = state.host(direct);
+        const handleFetch = host.handleFetch;
+        host.handleFetch = (url, init) => {
+          if (url.pathname !== "/oauth/token") return handleFetch(url, init);
+          host.handleFetch = handleFetch;
+          return handleFetch(url, init).then(() =>
+            replayRefusal("trace-renewal-replay", "EnvironmentAuthInvalidError", {
+              reason: "invalid_credential",
+            }),
+          );
+        };
+      }),
+      Auth.authorize(direct, { mode: "direct-dpop", expectRenewedFrom: "expired-direct-token" }),
+      Auth.expectCounts(direct, { tokenExchangesDelta: 2 }),
+      proofsAreUnique,
+
+      Story.Relay.linkHost(relayed),
+      Auth.rememberCounts(relayed),
+      Story.do("refuse the first relay connect as a replay", (state) => {
+        const handleFetch = state.relay.handleFetch;
+        state.relay.handleFetch = (url, init) => {
+          if (!url.pathname.endsWith("/connect")) return handleFetch(url, init);
+          state.relay.handleFetch = handleFetch;
+          return handleFetch(url, init).then(() =>
+            replayRefusal("trace-relay-replay", "RelayAuthInvalidError", {
+              reason: "invalid_dpop",
+            }),
+          );
+        };
+      }),
+      Auth.authorize(relayed, { mode: "dpop" }),
+      Auth.expectCounts(relayed, { relayConnectsDelta: 2, tokenExchangesDelta: 1 }),
+    );
+  });
+
+  const steppedRenewal = (
+    name: string,
+    mode: "relay" | "direct",
+    steps: (input: {
+      readonly box: typeof renewalBox;
+      readonly stepClock: (byMs: number) => StoryStep;
+    }) => ReadonlyArray<StoryStep>,
+  ) => {
+    let offsetMs = 0;
+    return Story.make({
+      name,
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [renewalBox],
+    })(
+      ...(mode === "relay"
+        ? [
+            // An adopted environment would renew on its own beside the loop under test.
+            Story.do("hold environment listing", (state) =>
+              Effect.map(Deferred.make<void>(), state.relay.setListGate),
+            ),
+            Story.Relay.linkHost(renewalBox),
+            Auth.authorize(renewalBox, { mode: "dpop-http" }),
+            Auth.setRelayDpop(renewalBox, { expiresInMs: 3_600_000 }),
+          ]
+        : [Auth.seedDirectDpop(renewalBox, { accessToken: "direct", expiresInMs: 3_600_000 })]),
+      Auth.rememberCounts(renewalBox),
+      Story.do("start renewal on a wall clock that can step", (state) =>
+        Effect.gen(function* () {
+          const base = yield* Clock.Clock;
+          const wall = () => base.currentTimeMillisUnsafe() + offsetMs;
+          yield* state
+            .auth()
+            .renewDpopBeforeExpiry({
+              expectedEnvironmentId: renewalBox.environmentId,
+              expiresAtEpochMs: wall() + 3_600_000,
+              ...(mode === "direct"
+                ? {
+                    directConnection: {
+                      connectionId: `bearer:${renewalBox.environmentId}:${renewalBox.options.httpBaseUrl}`,
+                      httpBaseUrl: renewalBox.options.httpBaseUrl!,
+                    },
+                  }
+                : {}),
+            })
+            .pipe(
+              Effect.provideService(Clock.Clock, {
+                ...base,
+                currentTimeMillisUnsafe: wall,
+                currentTimeMillis: Effect.sync(wall),
+              }),
+              Effect.forkScoped,
+            );
+          yield* Effect.yieldNow;
+        }),
+      ),
+      ...steps({
+        box: renewalBox,
+        stepClock: (byMs) =>
+          Story.do(`step the wall clock by ${byMs} ms`, () => {
+            offsetMs += byMs;
+          }),
+      }),
+    );
+  };
+  const renewalBox = Story.Host.define("env-stepped-renewal", {
+    label: "Stepped Box",
+    httpBaseUrl: "https://stepped.example.test",
+    dpopEnabled: true,
+  });
+
+  it.effect("renews on time after the clock steps back, for relay and direct sockets", () =>
+    Effect.gen(function* () {
+      for (const mode of ["relay", "direct"] as const) {
+        yield* steppedRenewal(`renewal-clock-back-${mode}`, mode, ({ box, stepClock }) => [
+          Story.advance("10 minutes"),
+          stepClock(-7_200_000),
+          Story.advance("48 minutes"),
+          Auth.expectCounts(box, { tokenExchangesDelta: 0 }),
+          Story.advance("1 minute"),
+          // The stored token still looks valid on the stepped clock, but the host is about to end it.
+          Auth.expectCounts(box, { tokenExchangesDelta: 1 }),
+          // The next one follows the renewed token's own hour.
+          Story.advance("50 minutes"),
+          Auth.expectCounts(box, { tokenExchangesDelta: 1 }),
+          Story.advance("9 minutes"),
+          Auth.expectCounts(box, { tokenExchangesDelta: 2 }),
+        ]);
+      }
+    }),
+  );
+
+  it.effect("renews within a minute of the clock jumping forward and keeps trying", () =>
+    steppedRenewal("renewal-clock-forward", "relay", ({ box, stepClock }) => [
+      Story.advance("10 minutes"),
+      stepClock(28_800_000),
+      Auth.setRelay(box, { connectFault: { kind: "unavailable", status: 503 } }),
+      Story.advance("1 minute"),
+      Auth.expectCounts(box, { relayConnectsDelta: 1, tokenExchangesDelta: 0 }),
+      Auth.setRelay(box, { connectFault: null }),
+      Story.advance("1 minute"),
+      Auth.expectCounts(box, { relayConnectsDelta: 2, tokenExchangesDelta: 1 }),
+      Story.advance("10 minutes"),
+      Auth.expectCounts(box, { relayConnectsDelta: 2, tokenExchangesDelta: 1 }),
+    ]),
   );
 });

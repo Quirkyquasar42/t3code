@@ -226,6 +226,28 @@ describe("createManagedRelayQueryManager", () => {
     }),
   );
 
+  it.effect("starts a fresh Clerk token read when the clock stepped back during a hung one", () =>
+    Effect.gen(function* () {
+      const token = clerkToken(4_102_444_800);
+      const readClerkToken = vi
+        .fn<() => Promise<string | null>>()
+        .mockReturnValueOnce(new Promise(() => {}))
+        .mockResolvedValue(token);
+      const session = createManagedRelaySession({ accountId: "account-1", readClerkToken });
+      yield* TestClock.setTime(7_200_000);
+      const hung = yield* session.readClerkToken().pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      expect(readClerkToken).toHaveBeenCalledTimes(1);
+
+      yield* TestClock.setTime(0);
+      const read = yield* session.readClerkToken().pipe(Effect.forkChild);
+      yield* TestClock.adjust(0);
+      expect(readClerkToken).toHaveBeenCalledTimes(2);
+      expect(yield* Fiber.join(read)).toBe(token);
+      yield* Fiber.interrupt(hung);
+    }),
+  );
+
   it.effect("updates the token provider without replacing a same-account session", () =>
     Effect.gen(function* () {
       const firstRead = vi.fn(() => Promise.resolve<string | null>(null));

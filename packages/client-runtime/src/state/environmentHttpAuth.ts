@@ -237,6 +237,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
     input.url(makeEnvironmentHttpApiUrlBuilder(baseUrl)[input.group]);
   return yield* Effect.gen(function* () {
     let rejectedAccessToken: string | undefined;
+    let replayedProof = false;
     for (;;) {
       let authorization = input.prepared.httpAuthorization;
       if (authorization?._tag === "Dpop") {
@@ -298,6 +299,18 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
       requestInFlight = false;
 
       if (Result.isFailure(result)) {
+        // The token is fine, only the proof was spent. The host may have acted on the first copy,
+        // so only a read is sent again.
+        if (
+          authorization?._tag === "Dpop" &&
+          input.method === "GET" &&
+          result.failure._tag === "EnvironmentAuthInvalidError" &&
+          result.failure.dpopFailureReason === "replay"
+        ) {
+          if (replayedProof) return yield* result.failure;
+          replayedProof = true;
+          continue;
+        }
         if (
           authorization?._tag === "Dpop" &&
           rejectedAccessToken === undefined &&
