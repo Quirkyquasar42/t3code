@@ -349,7 +349,8 @@ const host = process.argv[5] || "127.0.0.1";
 if (!Number.isInteger(port) || !Number.isInteger(timeoutMs) || !Number.isInteger(probeTimeoutMs)) {
   process.exit(1);
 }
-const deadline = Date.now() + timeoutMs;
+// Monotonic: a host clock step must not end the wait early or stretch it.
+const deadline = performance.now() + timeoutMs;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -382,7 +383,7 @@ function probe() {
 
 (async () => {
   let refusedOnly = true;
-  while (Date.now() < deadline) {
+  while (performance.now() < deadline) {
     const result = await probe();
     if (result === "ready") {
       process.exit(0);
@@ -1245,7 +1246,8 @@ while [ -z "$REMOTE_PORT" ] && ! managed_server_running "$(cat "$PID_FILE" 2>/de
   REMOTE_PID=""
   REMOTE_PORT=""
   REMOTE_MANAGED=""
-  OWNER_HOST="$(owner_elsewhere || true)"
+  # An archive older than this helper prints its help here and exits 1.
+  OWNER_HOST="$(owner_elsewhere)" || OWNER_HOST=""
   if [ -n "$OWNER_HOST" ]; then
     printf 'The T3 server that holds %s runs on %s, which shares this home directory, so no server was started here. To use T3 on both machines, stop that server and replace %s with a symlink to a directory on a disk the machines do not share. Each machine then has its own T3 home.\\n' "$DEFAULT_SERVER_HOME" "$OWNER_HOST" "$DEFAULT_SERVER_HOME" >&2
     exit 1
@@ -1799,6 +1801,8 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
   readonly controlPath: string | null;
   readonly remoteServerKind: "external" | "managed" | null;
   readonly scope: Scope.Closeable;
+  /** Outlives a failed tunnel, for diagnostics that must not delay its error. */
+  readonly diagnosticsScope: Scope.Scope;
 }): Effect.fn.Return<
   SshTunnelEntry,
   SshCommandError | SshInvalidTargetError | SshReadinessError,
@@ -1846,6 +1850,9 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    // "GatewayPorts yes" in the user's config would open the forward to the network.
+    "-o",
+    "GatewayPorts=no",
     "-n",
     "-N",
     "-L",
@@ -2035,15 +2042,9 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
         const localPortAvailableExit = yield* Effect.exit(
           net.canListenOnHost(input.localPort, "127.0.0.1"),
         );
-        const remoteLogTailExit = yield* Effect.exit(
-          readRemoteServerLogTail(input.resolvedTarget, input.authOptions),
-        );
         const processRunning = Exit.isSuccess(processRunningExit) ? processRunningExit.value : null;
         const localPortAvailable = Exit.isSuccess(localPortAvailableExit)
           ? localPortAvailableExit.value
-          : null;
-        const remoteLogTail = Exit.isSuccess(remoteLogTailExit)
-          ? remoteLogTailExit.value || null
           : null;
         yield* Effect.logWarning("ssh.tunnel.ready.failed", {
           ...sshTargetLogFields(input.resolvedTarget),
@@ -2060,12 +2061,25 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
           ...(Exit.isSuccess(localPortAvailableExit)
             ? {}
             : { localPortProbeError: localPortAvailableExit.cause }),
-          ...(remoteLogTail === null ? {} : { remoteLogTail }),
-          ...(Exit.isSuccess(remoteLogTailExit)
-            ? {}
-            : { remoteLogTailError: remoteLogTailExit.cause }),
           cause,
         });
+        // The remote log explains a server that stays silent behind a live ssh, not an ssh
+        // that died, and reading it signs in to the host once more.
+        if (processRunning !== true) return;
+        const logFields = {
+          ...sshTargetLogFields(input.resolvedTarget),
+          pid: child.pid,
+          remotePort: input.remotePort,
+        };
+        yield* readRemoteServerLogTail(input.resolvedTarget, input.authOptions).pipe(
+          Effect.flatMap((remoteLogTail) =>
+            Effect.logWarning("ssh.tunnel.ready.failed.remoteLog", { ...logFields, remoteLogTail }),
+          ),
+          Effect.catch((cause) =>
+            Effect.logWarning("ssh.tunnel.ready.failed.remoteLog", { ...logFields, cause }),
+          ),
+          Effect.forkIn(input.diagnosticsScope),
+        );
       }),
     ),
     Effect.onError(() =>
@@ -2085,6 +2099,9 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
 ): Effect.fn.Return<SshEnvironmentManagerShape, never, Scope.Scope> {
   const managerScope = yield* Scope.Scope;
   const tunnels = new Map<string, SshTunnelEntry>();
+  // Tunnels being created, which closeAllTunnels must reach too. Whoever takes a scope out
+  // before the tunnel is registered in `tunnels` closes it.
+  const startingScopes = new Set<Scope.Closeable>();
   const preferredPorts = new Map<string, number>();
   const tunnelClaims = new Map<string, SshTunnelEntry>();
   const pendingClaims = new Map<SshTunnelEntry, { claims: Set<string>; retained: boolean }>();
@@ -2149,12 +2166,19 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     );
   });
 
-  const closeAllTunnels = Effect.sync(() => [...tunnels.values()]).pipe(
-    Effect.flatMap((entries) =>
-      Effect.forEach(entries, closeTunnelEntry, { concurrency: "unbounded" }),
-    ),
-    Effect.ignore,
-  );
+  const closeAllTunnels = Effect.suspend(() => {
+    const starting = [...startingScopes];
+    startingScopes.clear();
+    return Effect.all(
+      [
+        Effect.forEach(starting, (scope) => Scope.close(scope, Exit.void), {
+          concurrency: "unbounded",
+        }),
+        Effect.forEach([...tunnels.values()], closeTunnelEntry, { concurrency: "unbounded" }),
+      ],
+      { concurrency: "unbounded" },
+    );
+  }).pipe(Effect.ignore);
 
   yield* Scope.addFinalizer(managerScope, closeAllTunnels);
 
@@ -2282,7 +2306,15 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     readonly key: string;
     readonly resolvedTarget: DesktopSshEnvironmentTarget;
     readonly runner?: RemoteT3RunnerOptions;
+    readonly entryScope: Scope.Closeable;
   }): Effect.fn.Return<SshTunnelEntry, SshEnvironmentEffectError, SshEnvironmentEffectContext> {
+    const { entryScope } = input;
+    const closedWhileStarting = Effect.failSync(
+      () =>
+        new SshReadinessError({
+          message: `The SSH tunnel to ${input.resolvedTarget.alias} was closed while it was starting.`,
+        }),
+    );
     yield* Effect.logDebug("ssh.environment.tunnel.create.start", {
       ...sshTargetLogFields(input.resolvedTarget),
       ...sshRunnerLogFields(input.runner),
@@ -2311,25 +2343,29 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       localPort,
       remotePort,
     });
-    const entryScope = yield* Scope.make("sequential");
     const tunnelEntry = yield* runWithSshAuth({
       key: input.key,
       target: input.resolvedTarget,
       operation: (authOptions) => {
         const start = (controlPath: string | null) =>
-          startSshTunnel({
-            key: input.key,
-            resolvedTarget: input.resolvedTarget,
-            remotePort,
-            remoteHost: remoteLaunch.remoteHost,
-            localPort,
-            httpBaseUrl,
-            wsBaseUrl,
-            authOptions,
-            controlPath,
-            remoteServerKind: remoteLaunch.remoteServerKind,
-            scope: entryScope,
-          });
+          Effect.suspend(() =>
+            startingScopes.has(entryScope)
+              ? startSshTunnel({
+                  key: input.key,
+                  resolvedTarget: input.resolvedTarget,
+                  remotePort,
+                  remoteHost: remoteLaunch.remoteHost,
+                  localPort,
+                  httpBaseUrl,
+                  wsBaseUrl,
+                  authOptions,
+                  controlPath,
+                  remoteServerKind: remoteLaunch.remoteServerKind,
+                  scope: entryScope,
+                  diagnosticsScope: managerScope,
+                })
+              : closedWhileStarting,
+          );
         // A fresh login cannot answer a second factor such as Duo, but the user's signed-in
         // ControlMaster already has. Without one, the auth failure goes on to the password prompt.
         return start(null).pipe(
@@ -2342,7 +2378,12 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
           ),
         );
       },
-    }).pipe(Effect.onError(() => Scope.close(entryScope, Exit.void).pipe(Effect.ignore)));
+    }).pipe(
+      Effect.catchCause((cause) =>
+        startingScopes.has(entryScope) ? Effect.failCause(cause) : closedWhileStarting,
+      ),
+    );
+    if (!startingScopes.delete(entryScope)) return yield* closedWhileStarting;
     tunnels.set(input.key, tunnelEntry);
     preferredPorts.set(input.key, localPort);
     const spawnerService = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -2495,11 +2536,19 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       yield* closeTunnelEntry(entry);
     }
 
+    const entryScope = yield* Scope.make("sequential");
+    startingScopes.add(entryScope);
     return yield* createTunnelEntry({
       key,
       resolvedTarget,
+      entryScope,
       ...(runner === undefined ? {} : { runner }),
     }).pipe(
+      Effect.onError(() =>
+        Effect.suspend(() =>
+          startingScopes.delete(entryScope) ? Scope.close(entryScope, Exit.void) : Effect.void,
+        ),
+      ),
       Effect.tapError((cause) =>
         Effect.logWarning("ssh.environment.tunnel.create.failed", {
           ...sshTargetLogFields(resolvedTarget),
