@@ -70,3 +70,4 @@ anything.
 - [03 · Release](./operations/03_release.md)
 - [04 · Observability](./operations/04_observability.md)
 - [05 · Relay observability](./operations/05_relay-observability.md)
+- [T3² side-by-side Windows build](./operations/t3sq-side-by-side-build.md)

@@ -17,6 +17,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { buildRemoteNodeEnvScript } from "@t3tools/ssh/tunnel";
 import { satisfiesSemverRange } from "@t3tools/shared/semver";
 
+import type { DesktopFlavor } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import { parseWslDistroList, type WslDistro } from "./wslPathParsing.ts";
@@ -1259,6 +1260,7 @@ const wslServiceRegistered = Effect.gen(function* () {
 export const makeIsAvailable = Effect.fn("DesktopWslEnvironment.makeIsAvailable")(function* (
   platform: NodeJS.Platform,
   windir: string,
+  flavor?: DesktopFlavor,
 ): Effect.fn.Return<
   boolean,
   never,
@@ -1268,6 +1270,8 @@ export const makeIsAvailable = Effect.fn("DesktopWslEnvironment.makeIsAvailable"
   | ChildProcessSpawner.ChildProcessSpawner
 > {
   if (platform !== "win32") return false;
+  // The server in a distro lives in ~/.t3 there, which the official app's WSL server owns.
+  if (flavor) return false;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
   const wslExePath = path.join(windir, "System32", "wsl.exe");
@@ -1389,7 +1393,11 @@ export const layer = Layer.effect(
     ): Effect.Effect<A, E> =>
       effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
-    const recheckAvailability = makeIsAvailable(environment.platform, windir).pipe(
+    const recheckAvailability = makeIsAvailable(
+      environment.platform,
+      windir,
+      environment.flavor,
+    ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(Path.Path, environment.path),

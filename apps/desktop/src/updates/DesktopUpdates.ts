@@ -552,6 +552,12 @@ export const make = Effect.gen(function* () {
     ));
 
   const resolveDisabledReason = Effect.sync(() => {
+    // Any feed this app could find is the official app's.
+    if (environment.flavor) {
+      return Option.some(
+        `${environment.flavor.displayName} does not update itself. Install a newer build.`,
+      );
+    }
     return Option.fromNullishOr(
       getAutoUpdateDisabledReason({
         policy,

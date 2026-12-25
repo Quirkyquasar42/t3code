@@ -107,15 +107,25 @@ const decodeLaunchInstanceMetadata = Schema.decodeUnknownOption(
   }),
 );
 
-function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean) {
+function createDesktopClerkBridge(
+  tokenDirectory: string,
+  isDevelopment: boolean,
+  isFlavor: boolean,
+) {
   return createClerkBridge({
     storage: storage({ path: tokenDirectory }),
     manageSingleInstanceLock: false,
     passkeys: true,
-    renderer: {
-      scheme: ElectronProtocol.getDesktopScheme(isDevelopment),
-      host: ElectronProtocol.DESKTOP_HOST,
-    },
+    // The bridge makes this app open the scheme's links for the whole account. A flavor keeps the
+    // scheme for its window, since servers allow no other origin, but leaves its links alone.
+    ...(isFlavor
+      ? {}
+      : {
+          renderer: {
+            scheme: ElectronProtocol.getDesktopScheme(isDevelopment),
+            host: ElectronProtocol.DESKTOP_HOST,
+          },
+        }),
   });
 }
 
@@ -185,6 +195,7 @@ export const make = Effect.gen(function* () {
         createDesktopClerkBridge(
           path.resolve(environment.stateDir, "clerk"),
           environment.isDevelopment,
+          environment.flavor !== undefined,
         ),
       catch: (cause) =>
         new DesktopClerkBridgeInitializationError({

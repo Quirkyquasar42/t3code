@@ -18,6 +18,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { DESKTOP_FLAVORS, type DesktopFlavor } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import * as DesktopBackendConfiguration from "./DesktopBackendConfiguration.ts";
@@ -73,6 +74,7 @@ function layerEnvironment(
     readonly otlpTracesUrl?: string;
     readonly otlpMetricsUrl?: string;
     readonly otlpLogsUrl?: string;
+    readonly flavor?: DesktopFlavor;
   },
 ) {
   return DesktopEnvironment.layer({
@@ -85,6 +87,7 @@ function layerEnvironment(
     isPackaged: options?.isPackaged ?? true,
     resourcesPath: options?.resourcesPath ?? "/missing/resources",
     runningUnderArm64Translation: false,
+    flavor: options?.flavor,
   }).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -277,6 +280,41 @@ describe("DesktopBackendConfiguration", () => {
         );
       }),
     ),
+  );
+
+  // The server prefers an inherited T3CODE_HOME to the home the app hands it.
+  it.effect("resolvePrimary keeps an inherited official home out of a side-by-side flavor", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-backend-config-test-",
+      });
+      const hostEnv = { T3CODE_HOME: path.join(baseDir, ".t3") };
+
+      const config = yield* Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        return yield* configuration.resolvePrimary;
+      }).pipe(
+        Effect.provide(
+          layerBackendConfiguration().pipe(
+            Layer.provideMerge(layerServerExposure),
+            Layer.provideMerge(DesktopAppSettings.layerTest()),
+            Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+            Layer.provideMerge(DesktopWslServerTree.layerTest()),
+            Layer.provideMerge(
+              layerEnvironment(baseDir, { platform: "win32", flavor: DESKTOP_FLAVORS.t3sq }),
+            ),
+          ),
+        ),
+        Effect.provideService(HostProcess.Environment, hostEnv),
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+
+      const backendEnv: Record<string, string | undefined> = { ...hostEnv, ...config.env };
+      assert.isUndefined(backendEnv.T3CODE_HOME);
+      assert.equal(config.bootstrap.t3Home, path.join(baseDir, ".t3sq"));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
   );
 
   it.effect("resolvePrimary keeps the app's Windows health detector out of the backend", () =>

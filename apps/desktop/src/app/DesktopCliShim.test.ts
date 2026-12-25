@@ -189,4 +189,16 @@ describe("renderCliShim", () => {
     expect(bare).toEqual([]);
     expect(lines).toContain('set "T3CODE_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
   });
+
+  it("pins a side-by-side flavor's launcher to its own home", () => {
+    const script = renderCliShim({
+      target: { kind: "windows", executable: "C:\\t3sq.exe", entry: "C:\\bin.mjs" },
+      shimPath: "C:\\.t3sq\\bin\\t3sq.cmd",
+      t3Home: "C:\\.t3sq",
+      pinHome: true,
+    });
+    expect(script.split("\r\n").filter((line) => line.includes("T3CODE_HOME"))).toEqual([
+      'set "T3CODE_HOME=C:\\.t3sq"',
+    ]);
+  });
 });

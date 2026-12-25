@@ -4,6 +4,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import { DESKTOP_FLAVORS } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 
@@ -70,6 +71,20 @@ describe("DesktopEnvironment", () => {
 
       assert.equal(development.stateDir, "/Users/alice/.t3/dev");
       assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
+    }),
+  );
+
+  it.effect("keeps a side-by-side flavor out of the official home, even with T3CODE_HOME set", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        { flavor: DESKTOP_FLAVORS.t3sq },
+        { T3CODE_HOME: "/Users/alice/.t3" },
+      );
+
+      assert.equal(environment.baseDir, "/Users/alice/.t3sq");
+      assert.equal(environment.stateDir, "/Users/alice/.t3sq/userdata");
+      assert.equal(environment.displayName, "T3²");
+      assert.equal(environment.appUserModelId, "local.t3sq.desktop");
     }),
   );
 });

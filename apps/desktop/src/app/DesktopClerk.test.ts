@@ -44,6 +44,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import { DESKTOP_FLAVORS, type DesktopFlavor } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as DesktopWebLinks from "./DesktopWebLinks.ts";
@@ -75,6 +76,7 @@ const layerDesktopClerk = (
   listeners = new Map<string, (...args: unknown[]) => void>(),
   stateDir = clerkStateDir,
   pathLayer = NodePathLayer.layerPosix,
+  flavor?: DesktopFlavor,
 ) => {
   const branding = DesktopEnvironment.resolveDesktopAppBranding({
     isDevelopment,
@@ -88,6 +90,7 @@ const layerDesktopClerk = (
     displayName: branding.displayName,
     appDataDirectory: "/tmp/app-data",
     platform,
+    flavor,
   } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]);
 
   const electronApp = {
@@ -186,6 +189,38 @@ describe("DesktopClerk", () => {
       ]);
       assert.strictEqual(createClerkBridgeMock.mock.calls[0]?.[0]?.storage, storageAdapter);
     },
+  );
+
+  // createClerkBridge makes its renderer scheme's links open this app for the whole Windows account.
+  it.effect("leaves t3code:// links to the official app in a side-by-side flavor", () =>
+    Effect.gen(function* () {
+      storageMock.mockReturnValue(storageAdapter);
+      createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
+      const build = (flavor?: DesktopFlavor) =>
+        Effect.scoped(
+          Layer.build(
+            layerDesktopClerk(
+              false,
+              [],
+              "win32",
+              DesktopPreReadyFileSystem.layer,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              flavor,
+            ),
+          ),
+        );
+
+      yield* build();
+      yield* build(DESKTOP_FLAVORS.t3sq);
+
+      assert.deepEqual(
+        createClerkBridgeMock.mock.calls.map(([options]) => options.renderer),
+        [{ scheme: "t3code", host: "app" }, undefined],
+      );
+    }),
   );
 
   it.effect.each(["before configure", "after configure"] as const)(

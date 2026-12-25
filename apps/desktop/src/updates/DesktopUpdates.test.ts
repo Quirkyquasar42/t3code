@@ -19,6 +19,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
+import { DESKTOP_FLAVORS } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
@@ -1169,6 +1170,25 @@ describe("describeUpdateErrorCause", () => {
       "404 Not Found",
     );
   });
+});
+
+// The harness has a feed; without the flavor this app checks it and installs what it finds.
+it.effect("never checks or installs updates in a side-by-side flavor", () => {
+  const harness = makeHarness({ flavor: DESKTOP_FLAVORS.t3sq });
+
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const updates = yield* DesktopUpdates.DesktopUpdates;
+      const desktopState = yield* DesktopState.DesktopState;
+      yield* updates.configure;
+      yield* TestClock.adjust("10 minutes");
+
+      assert.equal((yield* updates.getState).status, "disabled");
+      assert.isFalse(yield* Ref.get(desktopState.canInstallUpdates));
+      assert.isFalse((yield* updates.check("menu")).checked);
+      assert.equal(harness.checkCount(), 0);
+    }),
+  ).pipe(Effect.provide(harness.layer));
 });
 
 describe("DesktopUpdates under a managed policy", () => {
