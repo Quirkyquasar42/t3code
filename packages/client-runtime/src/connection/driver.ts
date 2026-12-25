@@ -110,6 +110,38 @@ export class ConnectionDriver extends Context.Service<
   }
 >()("@t3tools/client-runtime/connection/driver/ConnectionDriver") {}
 
+/**
+ * A host on a VPN route that cannot be reached looks like a host that is off, so the failure is
+ * marked with the route it happened on. A failure that already names its cause is left alone.
+ */
+function failureOnRoute(
+  route: ConnectionRoute,
+  failure: ConnectionAttemptError,
+): ConnectionAttemptError {
+  if (
+    failure._tag !== "ConnectionTransientError" ||
+    failure.failureCause !== undefined ||
+    failure.httpStatus !== undefined ||
+    (failure.hop !== undefined && failure.hop !== "server") ||
+    failure.via === "relay" ||
+    (failure.reason !== "network" &&
+      failure.reason !== "timeout" &&
+      failure.reason !== "transport") ||
+    connectionRouteKind(route) !== "vpn"
+  ) {
+    return failure;
+  }
+  return new ConnectionTransientError({
+    reason: failure.reason,
+    detail: failure.detail,
+    ...(failure.i18nMessage === undefined ? {} : { i18nMessage: failure.i18nMessage }),
+    ...(failure.traceId === undefined ? {} : { traceId: failure.traceId }),
+    ...(failure.hop === undefined ? {} : { hop: failure.hop }),
+    via: "direct",
+    failureCause: "vpn_unreachable",
+  });
+}
+
 const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")(function* <R>(
   entry: ConnectionCatalogEntry,
   checkRoute: (route: ConnectionRoute) => Effect.Effect<RouteCheck>,
@@ -134,6 +166,7 @@ const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")(functi
   const attempt = Effect.fnUntraced(function* (route: ConnectionRoute) {
     const routeScope = yield* Scope.fork(attemptScope);
     const result = yield* connectRoute(route).pipe(
+      Effect.mapError((failure) => failureOnRoute(route, failure)),
       Scope.provide(routeScope),
       Effect.onError((cause) => Scope.close(routeScope, Exit.failCause(cause))),
       Effect.result,

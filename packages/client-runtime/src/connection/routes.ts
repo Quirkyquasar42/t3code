@@ -122,10 +122,11 @@ function routeHostname(route: ConnectionRoute): string | null {
   }
 }
 
-export function directAddressKind(hostname: string, tailscale = false) {
+/** `vpn`: the host found the address on a VPN tunnel adapter, which no address range can tell. */
+export function directAddressKind(hostname: string, tailscale = false, vpn = false) {
   if (isLocalLoopbackHost(hostname)) return "loopback";
   if (tailscale || isTailnetHost(hostname)) return "tailnet";
-  if (isSharedAddressSpaceHost(hostname)) return "vpn";
+  if (vpn || isSharedAddressSpaceHost(hostname)) return "vpn";
   // OpenWrt and many home routers name LAN hosts under `.lan`.
   return isPrivateNetworkHost(hostname) || normalizeHostname(hostname).endsWith(".lan")
     ? "lan"
@@ -146,6 +147,7 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
       return directAddressKind(
         hostname,
         profile?._tag === "BearerConnectionProfile" && profile.network === "tailscale",
+        profile?._tag === "BearerConnectionProfile" && profile.vpn === true,
       );
     }
   }
@@ -353,6 +355,7 @@ export function mergeLearnedRoutes(input: {
       : undefined;
   const reported = new Map<string, URL>();
   const tailscaleOrigins = new Set<string>();
+  const vpnOrigins = new Set<string>();
   for (const endpoint of input.reported) {
     let url: URL;
     try {
@@ -366,6 +369,7 @@ export function mergeLearnedRoutes(input: {
     if (isLocalLoopbackHost(url.hostname)) continue;
     reported.set(url.origin, url);
     if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
+    if (endpoint.vpn === true) vpnOrigins.add(url.origin);
   }
   const normalized = (url: string) => url.replace(/\/+$/, "");
   const known = new Set(
@@ -374,19 +378,23 @@ export function mergeLearnedRoutes(input: {
       return url === null || isLearned(route) ? [] : [normalized(url)];
     }),
   );
-  const kept = saved.flatMap((route): ReadonlyArray<ConnectionRoute> => {
+  const asReported = (route: ConnectionRoute, url: string) =>
+    withNetwork(route, tailscaleOrigins.has(normalized(url)), vpnOrigins.has(normalized(url)));
+  // Marked first: whether a paired token may go to a plain HTTP address depends on the
+  // network its own route is on, as this report describes it.
+  const marked = saved.map((route) => {
     const url = routeHttpBaseUrl(route);
-    if (!isLearned(route)) {
-      return [
-        url === null || !reported.has(normalized(url))
-          ? route
-          : withNetwork(route, tailscaleOrigins.has(normalized(url))),
-      ];
-    }
+    return isLearned(route) || url === null || !reported.has(normalized(url))
+      ? route
+      : asReported(route, url);
+  });
+  const kept = marked.flatMap((route): ReadonlyArray<ConnectionRoute> => {
+    if (!isLearned(route)) return [route];
+    const url = routeHttpBaseUrl(route);
     if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
-    if (sendsTokenInClear(saved, route, tailscaleOrigins.has(normalized(url)))) return [];
+    if (sendsTokenInClear(marked, route, tailscaleOrigins.has(normalized(url)))) return [];
     known.add(normalized(url));
-    return [withNetwork(route, tailscaleOrigins.has(normalized(url)))];
+    return [asReported(route, url)];
   });
   let next: ReadonlyArray<ConnectionRoute> = kept;
   for (const url of reported.values()) {
@@ -395,7 +403,7 @@ export function mergeLearnedRoutes(input: {
       url.protocol === "http:" &&
       sharedCredential !== undefined &&
       !tailscaleOrigins.has(url.origin) &&
-      !tokenAllowsPlainHttp(saved, sharedCredential)
+      !tokenAllowsPlainHttp(marked, sharedCredential)
     ) {
       continue;
     }
@@ -421,6 +429,7 @@ export function mergeLearnedRoutes(input: {
           learned: true,
           ...(authorization === undefined ? {} : { authorization }),
           ...(tailscaleOrigins.has(url.origin) ? { network: "tailscale" as const } : {}),
+          ...(vpnOrigins.has(url.origin) ? { vpn: true as const } : {}),
         }),
       ),
     });
@@ -483,12 +492,15 @@ export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<Conne
 export interface ReportedEndpoint {
   readonly httpBaseUrl: string;
   readonly kind?: string;
+  readonly vpn?: boolean;
 }
 
-function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRoute {
+function withNetwork(route: ConnectionRoute, tailscale: boolean, vpn: boolean): ConnectionRoute {
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile") return route;
-  if ((profile.network === "tailscale") === tailscale) return route;
+  if ((profile.network === "tailscale") === tailscale && (profile.vpn === true) === vpn) {
+    return route;
+  }
   return {
     target: route.target,
     profile: Option.some(
@@ -501,6 +513,7 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
         ...(profile.learned === undefined ? {} : { learned: profile.learned }),
         ...(profile.authorization === undefined ? {} : { authorization: profile.authorization }),
         ...(tailscale ? { network: "tailscale" as const } : {}),
+        ...(vpn ? { vpn: true as const } : {}),
         ...(profile.pairedOver === undefined ? {} : { pairedOver: profile.pairedOver }),
       }),
     ),

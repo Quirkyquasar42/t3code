@@ -18,6 +18,7 @@ import {
 import {
   AVAILABLE_CONNECTION_STATE,
   type ConnectionAttemptError,
+  ConnectionTransientError,
   type SupervisorConnectionState,
 } from "./model.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
@@ -279,5 +280,70 @@ describe("presentConnectionDiagnosis", () => {
     );
     expect(legacy?.headline).toBe("T3 Code on Mac mini did not accept this device");
     expect(legacy?.steps.join(" ")).toContain("expired or was revoked");
+  });
+
+  it("points at this device's VPN client, not the host, when a connect never left the device", () => {
+    const refused = (failureCause: "mesh_disconnected" | "device_blocked") =>
+      diagnose(
+        backoff(
+          new ConnectionTransientError({
+            reason: "network",
+            detail: "ssh: connect to host 10.88.99.2 port 22: Permission denied",
+            hop: "device",
+            via: "direct",
+            failureCause,
+          }),
+        ),
+        "direct",
+      );
+
+    const mesh = refused("mesh_disconnected");
+    expect(mesh?.headline).toBe("Cloudflare One Client on this device is not connected");
+    expect(mesh?.hops.map((hop) => `${hop.hop}:${hop.result}`)).toEqual([
+      "device:failed",
+      "server:unchecked",
+    ]);
+    expect(mesh?.steps).toEqual([
+      "Open Cloudflare One Client on this device and wait until it shows Connected. T3 Code reconnects on its own.",
+      "If it stays on Connecting, turn it off and on again or run `warp-cli connect`.",
+      "Nothing needs fixing on Mac mini: the connection never left this device.",
+    ]);
+    expect(mesh?.moreInfoUrl).toBeNull();
+    expect(mesh?.facts).toContainEqual(["Cause", "mesh_disconnected"]);
+
+    const blocked = refused("device_blocked");
+    expect(blocked?.headline).toBe("This device blocked the connection to Mac mini");
+    expect(blocked?.steps).toEqual([
+      "A VPN client, mesh client, or firewall on this device refused the connection before it left the device.",
+      "If you reach Mac mini through Cloudflare One Client or another VPN, check that it is connected, then retry.",
+      "Nothing needs fixing on Mac mini: the connection never left this device.",
+    ]);
+    expect(blocked?.moreInfoUrl).toBeNull();
+  });
+
+  it("names the VPN route when a host on one stops answering, without clearing this device", () => {
+    const diagnosis = diagnose(
+      backoff(
+        new ConnectionTransientError({
+          reason: "network",
+          detail: "Failed to fetch",
+          hop: "server",
+          via: "direct",
+          failureCause: "vpn_unreachable",
+        }),
+      ),
+      // The environment's usual route does not decide: this attempt failed on a direct one.
+      "relay",
+    );
+    expect(diagnosis?.headline).toBe("This device can't reach Mac mini over its VPN route");
+    expect(diagnosis?.hops.map((hop) => `${hop.hop}:${hop.result}`)).toEqual([
+      "device:unchecked",
+      "server:failed",
+    ]);
+    expect(diagnosis?.steps).toEqual([
+      "Check that the VPN or mesh client is connected on this device and on Mac mini.",
+      "Make sure Mac mini is awake and online.",
+    ]);
+    expect(diagnosis?.moreInfoUrl).toBeNull();
   });
 });

@@ -61,6 +61,8 @@ interface Located {
   readonly guessed?: true;
 }
 
+const CLOUDFLARE_CLIENT = "Cloudflare One Client";
+
 const NOT_ANSWERING: ReadonlySet<ConnectionFailureCause> = new Set([
   "origin_unreachable",
   "invalid_response",
@@ -76,6 +78,10 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
   }
   if (failure?.reason === "session-pending" && failure.failureCause === undefined) {
     return { hop: "device", cause: "session_pending" };
+  }
+  // A dead VPN path and a host that is off look the same from here, so this device is not cleared.
+  if (failure?.failureCause === "vpn_unreachable") {
+    return { hop: "server", cause: "vpn_unreachable", guessed: true };
   }
   if (failure?.hop !== undefined) {
     return { hop: failure.hop, cause: failure.failureCause ?? null };
@@ -153,6 +159,12 @@ function headline(
       return resolve(msg`${{ host }}'s tunnel refused the connection`);
     case "timeout":
       return resolve(msg`${{ host }} did not answer in time`);
+    case "mesh_disconnected":
+      return resolve(msg`${{ client: CLOUDFLARE_CLIENT }} on this device is not connected`);
+    case "device_blocked":
+      return resolve(msg`This device blocked the connection to ${{ host }}`);
+    case "vpn_unreachable":
+      return resolve(msg`This device can't reach ${{ host }} over its VPN route`);
     case "unknown":
     case null:
       break;
@@ -308,6 +320,35 @@ function steps(
     case "timeout":
     case "unknown":
       return [resolve(msg`Make sure ${{ host }} is awake and online.`), checkHost];
+    case "mesh_disconnected":
+      return [
+        resolve(
+          msg`Open ${{ client: CLOUDFLARE_CLIENT }} on this device and wait until it shows Connected. T3 Code reconnects on its own.`,
+        ),
+        resolve(
+          msg`If it stays on Connecting, turn it off and on again or run \`warp-cli connect\`.`,
+        ),
+        resolve(msg`Nothing needs fixing on ${{ host }}: the connection never left this device.`),
+      ];
+    case "device_blocked":
+      return [
+        resolve(
+          msg(
+            "A VPN client, mesh client, or firewall on this device refused the connection before it left the device.",
+          ),
+        ),
+        resolve(
+          msg`If you reach ${{ host }} through ${{ client: CLOUDFLARE_CLIENT }} or another VPN, check that it is connected, then retry.`,
+        ),
+        resolve(msg`Nothing needs fixing on ${{ host }}: the connection never left this device.`),
+      ];
+    case "vpn_unreachable":
+      return [
+        resolve(
+          msg`Check that the VPN or mesh client is connected on this device and on ${{ host }}.`,
+        ),
+        resolve(msg`Make sure ${{ host }} is awake and online.`),
+      ];
     case null:
       break;
   }
@@ -368,6 +409,10 @@ function helpSection(
 ): T3ConnectTroubleshootingSection {
   switch (located.cause) {
     case "offline":
+    // Raised on direct routes only, which show no help link.
+    case "mesh_disconnected":
+    case "device_blocked":
+    case "vpn_unreachable":
       return "this-device-cant-reach-t3-connect";
     case "outdated":
       return "the-host-runs-an-older-t3-code";

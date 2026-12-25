@@ -1,11 +1,13 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { mSource } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 import {
   BearerConnectionProfile,
+  ConnectionProfile,
   type ConnectionCatalogEntry,
   type ConnectionRoute,
 } from "./catalog.ts";
@@ -16,6 +18,7 @@ import {
   connectionRouteKind,
   connectionRouteLabelText,
   credentialConnectionId,
+  directAddressKind,
   insertRoute,
   entryWithRoutes,
   mergeLearnedRoutes,
@@ -28,6 +31,8 @@ import {
 } from "./routes.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
+const decodeProfile = Schema.decodeUnknownSync(ConnectionProfile);
+const encodeProfile = Schema.encodeSync(ConnectionProfile);
 
 function direct(id: string, httpBaseUrl: string): ConnectionRoute {
   return {
@@ -350,5 +355,136 @@ describe("learned routes", () => {
       expect(profileOf(route)).toMatchObject({ authorization: "t3-connect" });
       expect(connectionRouteId(route.target)).not.toContain("@");
     }
+  });
+});
+
+describe("routes on a VPN tunnel adapter", () => {
+  const MESH_URL = "http://10.88.99.2:3773/";
+  const MESH_ORIGIN = "http://10.88.99.2:3773";
+  const relayOnly: ConnectionCatalogEntry = {
+    target: RELAY.target,
+    profile: RELAY.profile,
+    enabled: true,
+  };
+  const ids = (routes: ReadonlyArray<ConnectionRoute> | null) =>
+    routes?.map((route) => connectionRouteId(route.target)) ?? null;
+  const profileOf = (route: ConnectionRoute) =>
+    Option.getOrThrow(route.profile) as BearerConnectionProfile;
+  const flagged = (route: ConnectionRoute): ConnectionRoute => ({
+    target: route.target,
+    profile: Option.some(new BearerConnectionProfile({ ...profileOf(route), vpn: true })),
+  });
+  const MESH = direct("mesh", MESH_URL);
+
+  it("is a VPN route when the host flagged its private address, and LAN otherwise", () => {
+    expect(connectionRouteKind(MESH)).toBe("lan");
+    expect(connectionRouteLabelText(MESH)).toBe("LAN");
+    expect(connectionRouteKind(flagged(MESH))).toBe("vpn");
+    expect(connectionRouteLabelText(flagged(MESH))).toBe("VPN");
+    // The flag never outranks what the address itself proves.
+    expect(directAddressKind("127.0.0.1", false, true)).toBe("loopback");
+    expect(directAddressKind("100.101.102.103", true, true)).toBe("tailnet");
+    expect(directAddressKind("desk.example.com", false, true)).toBe("vpn");
+  });
+
+  it("keeps the flag through the saved catalog and reads a profile saved without it", () => {
+    const encoded = encodeProfile(profileOf(flagged(MESH)));
+    expect(encoded).toMatchObject({ vpn: true });
+    expect(decodeProfile(encoded)).toMatchObject({ vpn: true, httpBaseUrl: MESH_URL });
+    expect(decodeProfile(encodeProfile(profileOf(MESH)))).not.toHaveProperty("vpn");
+  });
+
+  it("learns a flagged address as VPN, after LAN and beside Tailscale", () => {
+    const routes = mergeLearnedRoutes({
+      entry: relayOnly,
+      activeRoute: RELAY,
+      reported: [
+        { kind: "tailnet", httpBaseUrl: "http://100.101.102.103:3773/" },
+        { kind: "lan", vpn: true, httpBaseUrl: MESH_URL },
+        { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+      ],
+      allowInsecure: true,
+    })!;
+    expect(routes.map(connectionRouteKind)).toEqual(["lan", "tailnet", "vpn", "relay"]);
+    const mesh = routes.find((route) => connectionRouteKind(route) === "vpn")!;
+    expect(profileOf(mesh)).toMatchObject({ vpn: true, learned: true, httpBaseUrl: MESH_URL });
+    expect(profileOf(routes[0]!)).not.toHaveProperty("vpn");
+    expect(profileOf(routes[1]!)).not.toHaveProperty("vpn");
+  });
+
+  it("marks a saved route at a flagged address and unmarks it when the host stops flagging it", () => {
+    const entry = entryWithRoutes(relayOnly, [MESH, RELAY]);
+    const marked = mergeLearnedRoutes({
+      entry,
+      activeRoute: RELAY,
+      reported: [{ kind: "lan", vpn: true, httpBaseUrl: MESH_URL }],
+      allowInsecure: true,
+    })!;
+    expect(ids(marked)).toEqual(["mesh", "relay"]);
+    expect(connectionRouteKind(marked[0]!)).toBe("vpn");
+    expect(profileOf(marked[0]!)).toMatchObject({ vpn: true });
+
+    const unmarked = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, marked),
+      activeRoute: RELAY,
+      reported: [{ kind: "lan", httpBaseUrl: MESH_URL }],
+      allowInsecure: true,
+    })!;
+    expect(connectionRouteKind(unmarked[0]!)).toBe("lan");
+    expect(profileOf(unmarked[0]!)).not.toHaveProperty("vpn");
+    // A host that no longer lists the address says nothing about it.
+    expect(
+      mergeLearnedRoutes({
+        entry: entryWithRoutes(relayOnly, marked),
+        activeRoute: RELAY,
+        reported: [],
+        allowInsecure: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps a token paired over a flagged address off plain HTTP LAN addresses", () => {
+    const lanOrigin = "http://192.168.1.10:3773";
+    const reported = [
+      { kind: "lan", vpn: true, httpBaseUrl: MESH_URL },
+      { kind: "lan", httpBaseUrl: `${lanOrigin}/` },
+    ];
+    // The first report after an update: the saved route is not flagged yet.
+    const first = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, [MESH]),
+      activeRoute: MESH,
+      reported,
+      allowInsecure: true,
+    })!;
+    expect(ids(first)).toEqual(["mesh"]);
+    expect(profileOf(first[0]!)).toMatchObject({ vpn: true });
+
+    // A LAN route learned before the host flagged the address borrows that token: it goes.
+    const stale = learned(`learned:${ENVIRONMENT_ID}:${lanOrigin}@mesh`, `${lanOrigin}/`);
+    const routes = [flagged(MESH), stale];
+    expect(sendsTokenInClear(routes, stale)).toBe(true);
+    expect(ids(usableRoutes(entryWithRoutes(relayOnly, routes)))).toEqual(["mesh"]);
+    expect(
+      ids(
+        mergeLearnedRoutes({
+          entry: entryWithRoutes(relayOnly, [MESH, stale]),
+          activeRoute: MESH,
+          reported,
+          allowInsecure: true,
+        }),
+      ),
+    ).toEqual(["mesh"]);
+  });
+
+  it("still sends a token paired on the LAN to the host's flagged address", () => {
+    const routes = mergeLearnedRoutes({
+      entry: entryWithRoutes(relayOnly, [LAN]),
+      activeRoute: LAN,
+      reported: [{ kind: "lan", vpn: true, httpBaseUrl: MESH_URL }],
+      allowInsecure: true,
+    })!;
+    expect(ids(routes)).toEqual(["lan", `learned:${ENVIRONMENT_ID}:${MESH_ORIGIN}@lan`]);
+    expect(connectionRouteKind(routes[1]!)).toBe("vpn");
+    expect(usableRoutes(entryWithRoutes(relayOnly, routes))).toHaveLength(2);
   });
 });
