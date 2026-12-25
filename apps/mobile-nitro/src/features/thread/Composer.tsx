@@ -8,7 +8,7 @@ import {
   providerSkillInstructions,
   resolveProviderSkillsForCwd,
 } from "@t3tools/client-runtime/providerSkills";
-import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
+import { executeAtomQuery, isAtomCommandUnanswered } from "@t3tools/client-runtime/state/runtime";
 import {
   type ActiveTurnComposerAction,
   composerRunsDraftLocally,
@@ -1448,7 +1448,9 @@ export const Composer = memo(function Composer(props: {
       result === null
         ? "This thread is still loading."
         : result._tag === "Failure"
-          ? failureText(result.cause)
+          ? isAtomCommandUnanswered(result)
+            ? m(msg("Message may not have been sent"))
+            : failureText(result.cause)
           : null;
     if (result?._tag === "Failure" && isBackgroundWorkRefusal(Cause.squash(result.cause))) {
       props.run?.onBackgroundWorkRefusal();

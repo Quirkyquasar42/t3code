@@ -49,7 +49,7 @@ const facts = (overrides: Partial<ReachabilityFacts>): ReachabilityFacts => ({
   managedTunnelConfigured: true,
   connector: connected,
   endpoint: null,
-  edgeReachable: null,
+  edge: null,
   exitNode: null,
   connectorStalled: false,
   ...overrides,
@@ -60,9 +60,10 @@ describe("classifyReachability", () => {
     [{ kind: "status", status: 502 }, "origin_unreachable"],
     [{ kind: "network_error" }, "timeout"],
   ] as const)("maps endpoint result %o to %s", (endpoint, cause) => {
-    expect(classifyReachability(facts({ endpoint, edgeReachable: true }), checkedAt)).toMatchObject(
-      { status: "unreachable", cause },
-    );
+    expect(classifyReachability(facts({ endpoint, edge: "reachable" }), checkedAt)).toMatchObject({
+      status: "unreachable",
+      cause,
+    });
   });
 });
 
@@ -87,7 +88,7 @@ const reachabilityLayer = (
     readonly spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
     readonly resolveExecutable?: SpawnExecutableResolver;
     readonly httpClient?: Layer.Layer<HttpClient.HttpClient>;
-    readonly edgeReachable?: boolean;
+    readonly edge?: ConnectReachability.EdgeProbe;
   } = {},
 ) =>
   ConnectReachability.layer.pipe(
@@ -120,7 +121,7 @@ const reachabilityLayer = (
           Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         ),
         Layer.succeed(ConnectReachability.TcpConnector, () =>
-          Effect.succeed(options.edgeReachable ?? true),
+          Effect.succeed(options.edge ?? "reachable"),
         ),
         options.httpClient ??
           Layer.succeed(
@@ -150,6 +151,35 @@ const reachabilityLayer = (
       ),
     ),
   );
+
+// Moves the clocks without running timers. A suspended host's monotonic clock counts the
+// suspended time on some platforms only; an NTP correction moves the wall clock alone.
+const withClockSteps = <A, E, R>(
+  body: (
+    step: (duration: Duration.Input, clocks: "wall" | "both") => Effect.Effect<void>,
+  ) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const testClock = yield* Clock.Clock;
+    let wallMillis = 0;
+    let monotonicMillis = 0;
+    const wallNow = () => testClock.currentTimeMillisUnsafe() + wallMillis;
+    const monotonicNow = () =>
+      testClock.monotonicTimeNanosUnsafe() + BigInt(monotonicMillis) * 1_000_000n;
+    const steppedClock: Clock.Clock = {
+      ...testClock,
+      currentTimeMillisUnsafe: wallNow,
+      currentTimeMillis: Effect.sync(wallNow),
+      monotonicTimeNanosUnsafe: monotonicNow,
+      monotonicTimeNanos: Effect.sync(monotonicNow),
+    };
+    return yield* body((duration, clocks) =>
+      Effect.sync(() => {
+        wallMillis += Duration.toMillis(duration);
+        if (clocks === "both") monotonicMillis += Duration.toMillis(duration);
+      }),
+    ).pipe(Effect.provideService(Clock.Clock, steppedClock));
+  });
 
 describe("ConnectReachability stale connector recovery", () => {
   it.effect("reports recovery from a brief 530 without a new readiness event", () => {
@@ -216,6 +246,113 @@ describe("ConnectReachability stale connector recovery", () => {
       }).pipe(Effect.provide(layer));
     }),
   );
+});
+
+describe("ConnectReachability after the host sleeps or its clock steps", () => {
+  const dead = Effect.succeed({ status: 530, body: { cloudflareError: 1033 } });
+  const stalledReason = expect.stringContaining("has not connected for over 3 minutes");
+
+  it.effect.each(["wall", "both"] as const)(
+    "counts a dead connector afresh after a sleep (%s clocks moved)",
+    (clocks) =>
+      withClockSteps((step) =>
+        Effect.gen(function* () {
+          const restartedAt = yield* Queue.unbounded<bigint>();
+          const layer = reachabilityLayer(dead, () =>
+            Clock.monotonicTimeNanos.pipe(
+              Effect.flatMap((at) => Queue.offer(restartedAt, at)),
+              Effect.as(true),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const reachability = yield* ConnectReachability.ConnectReachability;
+            expect(yield* reachability.check).toMatchObject({ cause: "no_connector" });
+            yield* TestClock.adjust(Duration.minutes(1));
+            yield* step(Duration.hours(8), clocks);
+            const wokeAt = yield* Clock.monotonicTimeNanos;
+            yield* reachability.check;
+            yield* TestClock.adjust(Duration.minutes(2));
+            const awakeFor = Duration.nanos((yield* Queue.take(restartedAt)) - wokeAt);
+            expect(Duration.toMinutes(awakeFor)).toBe(2);
+          }).pipe(Effect.provide(layer));
+        }),
+      ),
+  );
+
+  it.effect("still restarts a dead connector on time after the clock steps back", () =>
+    withClockSteps((step) =>
+      Effect.gen(function* () {
+        const restarts = yield* Queue.unbounded<number>();
+        const layer = reachabilityLayer(dead, (pid) =>
+          Queue.offer(restarts, pid).pipe(Effect.as(true)),
+        );
+        yield* Effect.gen(function* () {
+          const reachability = yield* ConnectReachability.ConnectReachability;
+          yield* reachability.check;
+          yield* step(Duration.hours(-2), "wall");
+          yield* TestClock.adjust(Duration.minutes(2));
+          expect(yield* Queue.take(restarts)).toBe(connected.pid);
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+  );
+
+  it.effect("reports a stalled connector only after three minutes awake", () =>
+    withClockSteps((step) =>
+      Effect.gen(function* () {
+        const reachability = yield* ConnectReachability.ConnectReachability;
+        for (const [duration, clocks] of [
+          [Duration.hours(8), "wall"],
+          [Duration.hours(8), "both"],
+        ] as const) {
+          yield* reachability.check;
+          yield* step(duration, clocks);
+          expect(yield* reachability.check).not.toMatchObject({ reason: stalledReason });
+        }
+        yield* step(Duration.hours(-2), "wall");
+        yield* TestClock.adjust(Duration.minutes(3));
+        expect(yield* reachability.check).toMatchObject({ reason: stalledReason });
+      }).pipe(
+        Effect.provide(
+          reachabilityLayer(Effect.die("unused"), () => Effect.succeed(false), {
+            connector: notConnected,
+          }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("checks again soon after a wake instead of keeping the result from before", () => {
+    let status = 200;
+    let checks = 0;
+    return withClockSteps((step) =>
+      Effect.gen(function* () {
+        const reachability = yield* ConnectReachability.ConnectReachability;
+        expect(yield* reachability.check).toMatchObject({ status: "reachable" });
+        status = 502;
+        yield* TestClock.adjust(Duration.minutes(1));
+        expect(checks).toBe(1);
+        yield* step(Duration.hours(8), "wall");
+        yield* TestClock.adjust(Duration.seconds(35));
+        const unreachable = yield* reachability.tunnelChanges.pipe(
+          Stream.filter((tunnel) => tunnel?.unreachable === true),
+          Stream.runHead,
+        );
+        expect(Option.getOrNull(unreachable)?.pid).toBe(connected.pid);
+      }).pipe(
+        Effect.provide(
+          reachabilityLayer(
+            (request) =>
+              Effect.sync(() => {
+                if (!isPublicDnsQuery(request.url)) checks += 1;
+                return { status, body: "" };
+              }),
+            () => Effect.succeed(false),
+          ),
+        ),
+      ),
+    );
+  });
 });
 
 describe("ConnectReachability latest result", () => {
@@ -392,6 +529,36 @@ describe("ConnectReachability DNS failures", () => {
   );
 });
 
+describe("ConnectReachability publication wait", () => {
+  it.effect("ends on time when the clock steps back while public DNS lacks the name", () =>
+    withClockSteps((step) =>
+      Effect.gen(function* () {
+        const asked = yield* Queue.unbounded<void>();
+        const lookedUp = yield* Queue.unbounded<void>();
+        const layer = reachabilityLayer(
+          (request) =>
+            isPublicDnsQuery(request.url)
+              ? Queue.offer(asked, undefined).pipe(
+                  Effect.as({ status: 200, body: JSON.stringify({ Status: 3 }) }),
+                )
+              : Queue.offer(lookedUp, undefined).pipe(Effect.as({ status: 200, body: "" })),
+          () => Effect.succeed(false),
+        );
+        yield* Effect.gen(function* () {
+          const reachability = yield* ConnectReachability.ConnectReachability;
+          yield* reachability.check.pipe(Effect.forkChild);
+          yield* Queue.take(asked);
+          yield* step(Duration.hours(-2), "wall");
+          yield* reachability.check.pipe(Effect.forkChild);
+          yield* Queue.take(asked);
+          yield* TestClock.adjust(Duration.seconds(11));
+          expect(yield* Queue.size(lookedUp)).toBe(2);
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+  );
+});
+
 // After wake a cached address can resolve before the route returns, so connect fails instead.
 const connectFailed = (...codes: ReadonlyArray<string>) => {
   const attempts = codes.map((code) =>
@@ -507,11 +674,24 @@ describe("ConnectReachability tailscale and edge probes", () => {
           connector: notConnected,
           spawner,
           resolveExecutable: tailscaleOnPath,
-          edgeReachable: false,
+          edge: "unreachable",
         }),
       );
       expect(result).toMatchObject({ cause: "edge_unreachable", hint: exitNodeHint });
       expect(counter.spawns).toBe(1);
+    }),
+  );
+
+  it.effect("blames DNS, not port 7844, when the edge names do not resolve", () =>
+    Effect.gen(function* () {
+      const result = yield* runCheck(
+        reachabilityLayer(Effect.succeed({ status: 200, body: "" }), noRestart, {
+          connector: notConnected,
+          edge: "dns_failed",
+        }),
+      );
+      expect(result).toMatchObject({ cause: "dns_failed" });
+      expect(JSON.stringify(result)).not.toContain("7844");
     }),
   );
 });

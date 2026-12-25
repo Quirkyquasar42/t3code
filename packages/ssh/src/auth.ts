@@ -7,12 +7,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { SshPasswordPromptError } from "./errors.ts";
+import { SshCommandError, SshPasswordPromptError } from "./errors.ts";
 
 export interface SshPasswordRequest {
   readonly destination: string;
@@ -276,7 +277,13 @@ export const buildSshChildEnvironment = Effect.fn("ssh/auth.buildSshChildEnviron
   };
 });
 
+const isSshCommandError = Schema.is(SshCommandError);
+// ssh exits with this for its own failures; otherwise it passes on the remote command's status.
+const SSH_OWN_FAILURE_EXIT_CODE = 255;
+
 export function isSshAuthFailure(error: unknown): boolean {
+  // A remote command's stderr can quote any log, including another program's failed login.
+  if (isSshCommandError(error) && error.exitCode !== SSH_OWN_FAILURE_EXIT_CODE) return false;
   const message = error instanceof Error ? error.message : String(error);
   const normalized = message.toLowerCase();
   return (

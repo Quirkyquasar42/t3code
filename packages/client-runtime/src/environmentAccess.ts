@@ -634,11 +634,18 @@ export function connectedPairingEndpoints(
       kind === "tailnet" ? (parseUrl(httpBaseUrl)?.origin ?? []) : [],
     ),
   );
+  const vpnOrigins = new Set(
+    reported.flatMap(({ vpn, httpBaseUrl }) =>
+      vpn === true ? (parseUrl(httpBaseUrl)?.origin ?? []) : [],
+    ),
+  );
   const endpoints = new Map<string, AdvertisedEndpoint>();
   for (const { httpBaseUrl, relay } of candidates) {
     const url = parseUrl(httpBaseUrl);
     if (url === null || endpoints.has(url.origin) || !namesThisMachineElsewhere(url)) continue;
-    const kind = relay ? "public" : directAddressKind(url.hostname, tailnetOrigins.has(url.origin));
+    const kind = relay
+      ? "public"
+      : directAddressKind(url.hostname, tailnetOrigins.has(url.origin), vpnOrigins.has(url.origin));
     endpoints.set(
       url.origin,
       createAdvertisedEndpoint({

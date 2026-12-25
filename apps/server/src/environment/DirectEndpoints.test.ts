@@ -169,6 +169,30 @@ describe("resolveBoundEndpoints", () => {
     ).toEqual([]);
   });
 
+  it("marks a private address on a tunnel adapter as a VPN address, not a LAN one", () => {
+    const endpoints = (interfaces: ReturnType<typeof NodeOS.networkInterfaces>, host = "0.0.0.0") =>
+      resolveBoundEndpoints({ platform: "linux", host, port: 3773, interfaces });
+    const lan = virtualInterface("192.168.1.10", "aa:bb:cc:dd:ee:ff");
+    const mesh = { kind: "lan", vpn: true, httpBaseUrl: "http://10.88.99.2:3773/" };
+
+    const interfaces = {
+      eth0: lan,
+      CloudflareWARP: virtualInterface("10.88.99.2", "00:00:00:00:00:00"),
+      tailscale0: virtualInterface("100.101.102.103", "00:00:00:00:00:00"),
+    };
+    expect(endpoints(interfaces)).toEqual([
+      { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+      mesh,
+      { kind: "tailnet", httpBaseUrl: "http://100.101.102.103:3773/" },
+    ]);
+    expect(endpoints(interfaces, "10.88.99.2")).toEqual([mesh]);
+    // Windows may report a link-layer address for the Cloudflare adapter.
+    expect(
+      endpoints({ CloudflareWARP: virtualInterface("10.88.99.2", "aa:bb:cc:dd:ee:01") }),
+    ).toEqual([mesh]);
+    expect(endpoints({ wg0: virtualInterface("10.88.99.2", "00:00:00:00:00:00") })).toEqual([mesh]);
+  });
+
   it("reports only the tailnet address on a cloud VM, whose private network no client shares", () => {
     expect(
       resolveBoundEndpoints({

@@ -6,8 +6,10 @@ import * as NodeOS from "node:os";
 import {
   formatHostForUrl,
   isBenchmarkingAddressHost,
+  isCloudflareOneInterfaceName,
   isPrivateNetworkHost,
   isSharedAddressSpaceHost,
+  isTunnelInterfaceAddress,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -67,6 +69,14 @@ const LINUX_CONTAINER_INTERFACE = /^(ve-|vb-|vz-)/;
 
 export const isVirtualInterface = (name: string, platform: NodeJS.Platform): boolean =>
   VIRTUAL_INTERFACE.test(name) || (platform === "linux" && LINUX_CONTAINER_INTERFACE.test(name));
+
+/** A VPN or mesh adapter. Its addresses can sit in any private range, so they look like LAN ones. */
+export const isTunnelInterface = (
+  name: string,
+  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+): boolean =>
+  isCloudflareOneInterfaceName(name) ||
+  entries.some((entry) => !entry.internal && isTunnelInterfaceAddress(entry));
 
 /**
  * Loopback or private-range IPv4 (LAN, tailnet, CGNAT), not link-local, in
@@ -187,9 +197,18 @@ const resolveHeadlessConnectionHost = (
   );
   const externalIpv4Entries =
     routableIpv4Entries.length > 0 ? routableIpv4Entries : eligibleIpv4Entries;
-  // A tailnet or other CGNAT address reaches fewer devices than the LAN one.
+  const tunnelAddresses = new Set(
+    Object.entries(interfaces).flatMap(([name, entries = []]) =>
+      isTunnelInterface(name, entries) ? entries.map((entry) => entry.address) : [],
+    ),
+  );
+  // A tailnet, VPN, mesh or other CGNAT address reaches fewer devices than the LAN one.
+  const nonSharedIpv4Entries = externalIpv4Entries.filter(
+    (entry) => !isSharedAddressSpaceHost(entry.address),
+  );
   const externalIpv4 = privateNetworkOnly
-    ? (externalIpv4Entries.find((entry) => !isSharedAddressSpaceHost(entry.address)) ??
+    ? (nonSharedIpv4Entries.find((entry) => !tunnelAddresses.has(entry.address)) ??
+      nonSharedIpv4Entries[0] ??
       externalIpv4Entries[0])
     : externalIpv4Entries[0];
   if (externalIpv4) {

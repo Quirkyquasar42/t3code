@@ -35,6 +35,7 @@ import { isLinuxVirtualMachine } from "./ServerEnvironmentMachine.ts";
 import {
   isLoopbackHost,
   isPrivateNetworkAddress,
+  isTunnelInterface,
   isVirtualInterface,
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
@@ -80,6 +81,11 @@ export function resolveBoundEndpoints(input: {
       isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
     ),
   );
+  const tunnelAddresses = new Set(
+    Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
+      isTunnelInterface(name, entries) ? entries.map((entry) => entry.address) : [],
+    ),
+  );
   const addresses = isWildcardHost(input.host)
     ? Object.entries(input.interfaces)
         .flatMap(([name, entries]) =>
@@ -106,6 +112,10 @@ export function resolveBoundEndpoints(input: {
     .map((address) => ({
       kind: tailscaleAddresses.has(address) ? "tailnet" : "lan",
       httpBaseUrl: `http://${formatHostForUrl(address)}:${input.port}/`,
+      // Only this machine can tell: clients see a private address and would treat it as a LAN one.
+      ...(tunnelAddresses.has(address) && !tailscaleAddresses.has(address)
+        ? { vpn: true as const }
+        : {}),
     }));
 }
 

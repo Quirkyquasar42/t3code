@@ -414,16 +414,26 @@ export function isAtomCommandInterrupted(result: AtomCommandResult<unknown, unkn
   return result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause);
 }
 
-/** A transport failure or a failure after commit leaves the command unanswered. */
+/** The command left and no answer came back, so the server may have applied it. */
+export function isAtomCommandUnanswered(result: AtomCommandResult<unknown, unknown>): boolean {
+  if (result._tag !== "Failure") return false;
+  const error = Cause.squash(result.cause);
+  return (
+    isLostTransportCause(result.cause) ||
+    (isEnvironmentRpcUnavailable(error) && error.outcomeUnknown === true)
+  );
+}
+
+/** A transport failure or a failure after commit leaves the command's outcome unknown. */
 export function isAtomCommandOutcomeUnknown(result: AtomCommandResult<unknown, unknown>): boolean {
   if (result._tag !== "Failure") return false;
-  if (isLostTransportCause(result.cause) || Cause.hasDies(result.cause)) return true;
+  if (isAtomCommandUnanswered(result) || Cause.hasDies(result.cause)) return true;
   const error = Cause.squash(result.cause);
   if (isDispatchError(error) && error.commandType === "message.dispatch") {
     // The RPC carries the server's cause as a defect. Its name survives the wire, its tag does not.
     return !(error.cause instanceof Error) || error.cause.name === "OrchestratorDispatchError";
   }
-  return isEnvironmentRpcUnavailable(error) && error.outcomeUnknown === true;
+  return false;
 }
 
 export function squashAtomCommandFailure(result: {

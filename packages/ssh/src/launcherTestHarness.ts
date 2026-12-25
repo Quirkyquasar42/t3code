@@ -88,6 +88,8 @@ export function runLauncher(
     readonly serviceServing?: boolean;
     // A server holds the home; `machine` is the claim file it left or still holds.
     readonly serverOwner?: { readonly machine: string; readonly held: boolean };
+    // An archive older than `owner-elsewhere` prints its help on stdout and exits 1.
+    readonly archiveLacksOwnerElsewhere?: boolean;
     readonly allowFailure?: boolean;
     // The desktop publishes runtime and removes the marker right after the first runtime read.
     readonly publishAfterFirstRuntimeRead?: boolean;
@@ -245,6 +247,10 @@ await Effect.runPromise(Command.runWith(sshHelperCommand, { version: "1.2.3" })(
 set -eu
 if [ "$1" = --version ]; then printf 1.2.3; exit; fi
 [ "$1" = __ssh-helper ]
+if [ "$2" = owner-elsewhere ] && [ "$TEST_LACKS_OWNER_ELSEWHERE" = 1 ]; then
+  printf 'USAGE\\n  t3 __ssh-helper <subcommand> [flags]\\n'
+  exit 1
+fi
 case "$2" in
   update-remaining) printf 'marker %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"; exec "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$HOME/helper.ts" "$2" "$3" ;;
   home-owned | owner-elsewhere) exec "$TEST_REAL_NODE" "$HOME/helper.ts" "$2" "$3" ;;
@@ -290,6 +296,7 @@ ${script}`,
         TEST_REAL_NODE: process.execPath,
         TEST_CLEAR_MARKER: options.clearMarkerOnReady ? "1" : "0",
         TEST_CLOCK_JUMP: options.clockJump === undefined ? "" : String(options.clockJump),
+        TEST_LACKS_OWNER_ELSEWHERE: options.archiveLacksOwnerElsewhere ? "1" : "0",
         TEST_SERVER_PID: String(process.pid),
         TEST_READY_AT: String(options.readyAt ?? 1_000_000),
         TEST_INITIAL_PORT: options.initialPort === undefined ? "" : String(options.initialPort),

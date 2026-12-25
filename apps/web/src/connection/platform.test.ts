@@ -8,16 +8,20 @@ import type {
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
 import { afterEach, vi } from "vite-plus/test";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  Wakeups,
 } from "@t3tools/client-runtime/connection";
 
 import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
+  disconnectDesktopSshEnvironment,
   isRejectedSecondaryBootstrap,
+  layerWakeups,
   nextRejectedSecondaryBootstrap,
   prepareDesktopSshEnvironment,
   provisionDesktopSshEnvironment,
@@ -39,19 +43,21 @@ const SSH_BOOTSTRAP = {
   pairingToken: "abandoned-token",
 };
 
+const openSetups: Array<PromiseWithResolvers<DesktopSshEnvironmentBootstrap>> = [];
+
 function pendingSetup() {
-  let resolve!: (bootstrap: DesktopSshEnvironmentBootstrap) => void;
-  let reject!: (cause: unknown) => void;
-  const promise = new Promise<DesktopSshEnvironmentBootstrap>((onResolve, onReject) => {
-    resolve = onResolve;
-    reject = onReject;
-  });
-  return { promise, resolve, reject };
+  const setup = Promise.withResolvers<DesktopSshEnvironmentBootstrap>();
+  openSetups.push(setup);
+  return setup;
 }
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  // An unfinished setup is remembered per host for the whole module until it settles.
+  const setups = openSetups.splice(0);
+  for (const setup of setups) setup.reject(new Error("abandoned by the test"));
+  await Promise.allSettled(setups.map((setup) => setup.promise));
 });
 
 function makeBridge(
@@ -314,6 +320,162 @@ describe("desktop SSH pairing", () => {
     }),
   );
 
+  const SAVED = {
+    target: TARGET,
+    expectedEnvironmentId: EnvironmentId.make("environment-ssh"),
+    bearerToken: "saved-token",
+  };
+
+  const interruptedReconnects = (bridge: DesktopBridge, count: number) =>
+    Effect.gen(function* () {
+      for (let attempt = 0; attempt < count; attempt += 1) {
+        const interrupted = yield* Effect.forkChild(prepareDesktopSshEnvironment(bridge, SAVED), {
+          startImmediately: true,
+        });
+        yield* Fiber.interrupt(interrupted);
+      }
+    });
+
+  it.effect("starts one setup for a reconnect that is interrupted and retried many times", () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const bridge = makeBridge(calls);
+      const setup = pendingSetup();
+      const ensure = vi.spyOn(bridge, "ensureSshEnvironment").mockReturnValue(setup.promise);
+      yield* interruptedReconnects(bridge, 5);
+
+      const live = yield* Effect.forkChild(prepareDesktopSshEnvironment(bridge, SAVED), {
+        startImmediately: true,
+      });
+      expect(ensure).toHaveBeenCalledExactlyOnceWith(TARGET, { issuePairingToken: false });
+      expect(calls).toEqual([]);
+      setup.resolve({ ...SSH_BOOTSTRAP, pairingToken: null });
+      const prepared = yield* Fiber.join(live);
+
+      expect(prepared.bearerToken).toBe("saved-token");
+      expect(ensure).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(["descriptor", "session"]);
+    }),
+  );
+
+  it.effect("reports an adopted reconnect's failure and then starts fresh", () =>
+    Effect.gen(function* () {
+      const bridge = makeBridge([]);
+      const setup = pendingSetup();
+      const ensure = vi.spyOn(bridge, "ensureSshEnvironment").mockReturnValueOnce(setup.promise);
+      yield* interruptedReconnects(bridge, 2);
+
+      const live = yield* Effect.forkChild(
+        prepareDesktopSshEnvironment(bridge, SAVED).pipe(Effect.flip),
+        { startImmediately: true },
+      );
+      setup.reject(new Error("remote launch failed"));
+      expect(yield* Fiber.join(live)).toBeInstanceOf(ConnectionTransientError);
+      expect(ensure).toHaveBeenCalledTimes(1);
+
+      expect((yield* prepareDesktopSshEnvironment(bridge, SAVED)).bearerToken).toBe("saved-token");
+      expect(ensure).toHaveBeenCalledTimes(2);
+    }),
+  );
+
+  it.effect("never hands an interrupted reconnect, which has no credential, to a pairing", () =>
+    Effect.gen(function* () {
+      const bridge = makeBridge([]);
+      const ensure = vi
+        .spyOn(bridge, "ensureSshEnvironment")
+        .mockReturnValueOnce(pendingSetup().promise);
+      yield* interruptedReconnects(bridge, 1);
+
+      const pairing = yield* Effect.forkChild(provisionDesktopSshEnvironment(bridge, TARGET), {
+        startImmediately: true,
+      });
+
+      expect(ensure).toHaveBeenLastCalledWith(TARGET, { issuePairingToken: true });
+      expect((yield* Fiber.join(pairing)).bearerToken).toBe("bearer-token");
+    }),
+  );
+
+  it.effect("does not adopt a reconnect that was started before a disconnect", () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const bridge = makeBridge(calls);
+      const ensure = vi
+        .spyOn(bridge, "ensureSshEnvironment")
+        .mockReturnValueOnce(pendingSetup().promise);
+      yield* interruptedReconnects(bridge, 1);
+      yield* disconnectDesktopSshEnvironment(bridge, TARGET);
+
+      const reconnect = yield* Effect.forkChild(prepareDesktopSshEnvironment(bridge, SAVED), {
+        startImmediately: true,
+      });
+
+      expect(ensure).toHaveBeenCalledTimes(2);
+      expect((yield* Fiber.join(reconnect)).bearerToken).toBe("saved-token");
+      expect(calls).toEqual(["disconnect", "ensure", "descriptor", "session"]);
+    }),
+  );
+
+  const failEnsure = (message: string) => {
+    const bridge = makeBridge([]);
+    vi.spyOn(bridge, "ensureSshEnvironment").mockRejectedValue(new Error(message));
+    return prepareDesktopSshEnvironment(bridge, SAVED).pipe(Effect.flip);
+  };
+  const IPC = "Error invoking remote method 'desktop:ensure-ssh-environment': ";
+
+  it.effect("names this device when its Cloudflare One client refused the connection", () =>
+    Effect.gen(function* () {
+      const error = yield* failEnsure(
+        `${IPC}DesktopSshConnectError: [ssh_connect:blocked-on-device] [cloudflare_one:not-connected] ssh: connect to host 10.88.99.2 port 22: Permission denied`,
+      );
+
+      expect(error).toBeInstanceOf(ConnectionTransientError);
+      expect(error).toMatchObject({
+        reason: "network",
+        hop: "device",
+        failureCause: "mesh_disconnected",
+        detail:
+          "Could not prepare the SSH environment: ssh: connect to host 10.88.99.2 port 22: Permission denied",
+      });
+    }),
+  );
+
+  it.effect.each([
+    ["[ssh_auth_cancelled:user] SSH authentication cancelled for devbox.", "cancelled for devbox."],
+    [
+      "[ssh_auth_cancelled:timeout] SSH authentication timed out for devbox.",
+      "timed out for devbox.",
+    ],
+    // Desktop builds from before the marker throw these exact texts.
+    ["SSH authentication cancelled for devbox.", "cancelled for devbox."],
+    ["SSH authentication timed out for devbox.", "timed out for devbox."],
+    ["SSH authentication was cancelled because the app window closed.", "window closed."],
+    ["SSH password prompt service stopped.", "service stopped."],
+  ] as const)("waits for the user after an unanswered password prompt: %s", ([message, text]) =>
+    Effect.gen(function* () {
+      const error = yield* failEnsure(message);
+
+      expect(error).toBeInstanceOf(ConnectionBlockedError);
+      expect(error.reason).toBe("authentication");
+      expect(error.detail.endsWith(text)).toBe(true);
+      expect(error.detail).not.toContain("[ssh_auth_cancelled");
+    }),
+  );
+
+  it.effect.each([
+    `${IPC}SshCommandError: websocket: failed to dial: context canceled`,
+    `${IPC}SshCommandError: Remote T3 server did not become ready.\njob cancelled by operator`,
+    `${IPC}SshCommandError: SSH authentication cancelled for devbox.`,
+    `${IPC}SshCommandError: banner: [ssh_auth_cancelled:user] maintenance`,
+    "ssh: connect to host cancel-box port 22: Connection refused",
+  ])("keeps retrying a failure whose text only mentions a cancel: %s", (message) =>
+    Effect.gen(function* () {
+      const error = yield* failEnsure(message);
+
+      expect(error).toBeInstanceOf(ConnectionTransientError);
+      expect(error.reason).toBe("remote-unavailable");
+    }),
+  );
+
   it.effect("stops before sending the saved token or pairing on a different machine", () =>
     Effect.gen(function* () {
       const calls: string[] = [];
@@ -327,6 +489,53 @@ describe("desktop SSH pairing", () => {
       expect(error).toMatchObject({ reason: "configuration" });
       expect(calls).toEqual(["ensure", "descriptor"]);
     }),
+  );
+});
+
+describe("desktop wakeups", () => {
+  const stubDesktopWindow = (bridge: Partial<DesktopBridge>) => {
+    const listeners = { addEventListener: () => {}, removeEventListener: () => {} };
+    vi.stubGlobal("window", { ...listeners, desktopBridge: bridge });
+    vi.stubGlobal("document", { ...listeners, visibilityState: "visible" });
+  };
+  const subscription = () => {
+    const subscribed = Promise.withResolvers<() => void>();
+    const unsubscribe = vi.fn();
+    const subscribe = (listener: () => void) => {
+      subscribed.resolve(listener);
+      return unsubscribe;
+    };
+    return { subscribe, unsubscribe, listener: Effect.promise(() => subscribed.promise) };
+  };
+  const firstWakeup = Effect.gen(function* () {
+    const wakeups = yield* Wakeups.ConnectionWakeups;
+    return yield* Effect.forkChild(wakeups.changes.pipe(Stream.take(1), Stream.runCollect), {
+      startImmediately: true,
+    });
+  });
+
+  it.effect("wakes connections once when the desktop app reports a new network address", () =>
+    Effect.gen(function* () {
+      const network = subscription();
+      stubDesktopWindow({ onNetworkChanged: network.subscribe });
+      const first = yield* firstWakeup;
+
+      (yield* network.listener)();
+
+      expect(yield* Fiber.join(first)).toEqual(["network-changed"]);
+    }).pipe(Effect.provide(layerWakeups)),
+  );
+
+  it.effect("still reports a system resume in a desktop build without the network signal", () =>
+    Effect.gen(function* () {
+      const resume = subscription();
+      stubDesktopWindow({ onSystemResume: resume.subscribe });
+      const first = yield* firstWakeup;
+
+      (yield* resume.listener)();
+
+      expect(yield* Fiber.join(first)).toEqual(["application-active-long"]);
+    }).pipe(Effect.provide(layerWakeups)),
   );
 });
 
@@ -395,6 +604,30 @@ describe("rejected desktop-local bootstrap tokens", () => {
     expect(nextRejectedSecondaryBootstrap(rejected, "http://a|ws://a|new-token", 1).delayMs).toBe(
       60_000,
     );
+  });
+});
+
+describe("rejected desktop-local bootstrap tokens across a clock change", () => {
+  const SIGNATURE = "http://a|ws://a|token";
+  const REJECTED_AT = 10 * 60 * 60_000;
+  const rejected = nextRejectedSecondaryBootstrap(undefined, SIGNATURE, REJECTED_AT);
+
+  it("waits out the delay while the clock runs forward", () => {
+    expect(rejected.delayMs).toBe(60_000);
+    expect(isRejectedSecondaryBootstrap(rejected, SIGNATURE, REJECTED_AT)).toBe(true);
+    expect(isRejectedSecondaryBootstrap(rejected, SIGNATURE, REJECTED_AT + 59_999)).toBe(true);
+    expect(isRejectedSecondaryBootstrap(rejected, SIGNATURE, REJECTED_AT + 60_000)).toBe(false);
+  });
+
+  it("retries when the clock was set back by more than the delay", () => {
+    const twoHoursEarlier = REJECTED_AT - 2 * 60 * 60_000;
+
+    expect(isRejectedSecondaryBootstrap(rejected, SIGNATURE, twoHoursEarlier)).toBe(false);
+    expect(nextRejectedSecondaryBootstrap(rejected, SIGNATURE, twoHoursEarlier)).toEqual({
+      signature: SIGNATURE,
+      retryAtEpochMs: twoHoursEarlier + 120_000,
+      delayMs: 120_000,
+    });
   });
 });
 

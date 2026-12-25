@@ -1,6 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- port probes are Promise helpers over raw node:net sockets and a node:http request
 // oxlint-disable effecttsgo/global-timers -- wait-ready polls in a plain async loop that sleeps between probes
-// oxlint-disable effecttsgo/global-date-in-effect -- the wait-ready deadline is tracked inside a plain async loop wrapped in Effect.promise
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -94,9 +93,10 @@ const waitReady = Command.make("wait-ready", {
 }).pipe(
   Command.withHandler(({ port, timeoutMs, probeTimeoutMs, host }) =>
     Effect.promise(async () => {
-      const deadline = Date.now() + timeoutMs;
+      // Monotonic: a host clock step must not end the wait early or stretch it.
+      const deadline = performance.now() + timeoutMs;
       let refusedOnly = true;
-      while (Date.now() < deadline) {
+      while (performance.now() < deadline) {
         const result = await probe(port, probeTimeoutMs, host);
         if (result === "ready") return;
         refusedOnly &&= result === "refused";

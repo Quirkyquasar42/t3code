@@ -23,6 +23,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as DesktopNetworkChanges from "../backend/DesktopNetworkChanges.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 import { getDesktopOrigin, getDesktopUrl } from "../electron/ElectronProtocol.ts";
@@ -31,6 +32,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
   MENU_ACTION_CHANNEL,
+  NETWORK_CHANGED_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
   SYSTEM_RESUME_CHANNEL,
@@ -1236,7 +1238,8 @@ export const make = Effect.gen(function* () {
 
       runFork(
         Effect.gen(function* () {
-          const now = yield* Clock.currentTimeMillis;
+          // A wall clock that steps back would hold the reload until it catches up.
+          const now = Number((yield* Clock.monotonicTimeNanos) / 1_000_000n);
           rendererRecoveryTimestamps = rendererRecoveryTimestamps.filter(
             (timestamp) => now - timestamp < RENDERER_RECOVERY_WINDOW_MS,
           );
@@ -1476,6 +1479,10 @@ export const make = Effect.gen(function* () {
   const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
   yield* powerMonitor.onSimpleEvent("resume", () => {
     runFork(dispatchRendererEvent(SYSTEM_RESUME_CHANNEL, undefined, { reveal: false }));
+  });
+  const networkChanges = yield* DesktopNetworkChanges.DesktopNetworkChanges;
+  yield* networkChanges.onAddressAdded(() => {
+    runFork(dispatchRendererEvent(NETWORK_CHANGED_CHANNEL, undefined, { reveal: false }));
   });
 
   return DesktopWindow.of({

@@ -13,6 +13,7 @@ import { afterAll, expect } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
 
 import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
+import { DESKTOP_FLAVORS, type DesktopFlavor } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import {
   buildWslRuntimeInstallScript,
@@ -309,8 +310,9 @@ const isAvailable = (
   policy?: Parameters<typeof DesktopManagedPolicy.layerTest>[0],
   serviceKeys: ReadonlyArray<string> = [STORE_SERVICE],
   registryReader?: WslServiceRegistryReader,
+  flavor?: DesktopFlavor,
 ) =>
-  makeIsAvailable("win32", "/windows").pipe(
+  makeIsAvailable("win32", "/windows", flavor).pipe(
     Effect.provide(
       Layer.mergeAll(
         FileSystem.layerNoop({ exists: (path) => Effect.succeed(path === WSL_EXE) }),
@@ -373,6 +375,15 @@ describe("makeIsAvailable", () => {
     Effect.gen(function* () {
       assert.isFalse(yield* isAvailable(undefined, []));
       assert.isTrue(yield* isAvailable(undefined, [INBOX_SERVICE]));
+    }),
+  );
+
+  // Both apps' WSL servers would use ~/.t3 inside the distro.
+  it.effect("turns WSL off in a side-by-side flavor", () =>
+    Effect.gen(function* () {
+      assert.isFalse(
+        yield* isAvailable(undefined, [STORE_SERVICE], undefined, DESKTOP_FLAVORS.t3sq),
+      );
     }),
   );
 

@@ -1,0 +1,4 @@
+# Handoff from M3 (renderer, not edited)
+
+1. `apps/web/src/connection/platform.ts` `sshPreparationError`: replace the `includes("cancel")` test with `parseSshAuthCancelled(message)`: `reason !== null` -> `ConnectionBlockedError{reason:"authentication", detail: parsed.message}`; everything else -> `sshPreparationFailure(message)` (`packages/client-runtime/src/connection/sshFailure.ts`). Until then an unreachable host shows the raw `[ssh_connect:...]` marker.
+2. `apps/web/src/components/settings/ConnectionsSettings.logic.ts` `formatDesktopSshConnectionError` (~L242, used by `AddEnvironmentDialog.tsx`): it strips only the IPC prefix and `Ssh...Error:`. Now it also receives `DesktopSshConnectError: [ssh_connect:...] ...` and `[ssh_auth_cancelled:...] ...`, so the add-environment form shows markers. Run the text through `parseSshConnectFailure(...).message` and `parseSshAuthCancelled(...).message`. This file is in nobody's chunk list.

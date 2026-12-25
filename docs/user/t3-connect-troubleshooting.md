@@ -44,7 +44,8 @@ The host's T3 Connect address failed DNS, TLS, connection, or timed out.
 
 1. Confirm the host is online and run `t3 connect status`.
 2. If only the host fails, check DNS/VPN/proxy (stale DNS caches clear in ~30 minutes).
-3. If the address no longer points to this host, re-link it: toggle **T3 Connect** off and on in **Settings → Sharing & access**, or run `t3 connect link` and restart the server.
+3. If the host cannot look up Cloudflare's tunnel servers, check its DNS settings and any VPN that handles DNS (Cloudflare One/WARP, Tailscale).
+4. If the address no longer points to this host, re-link it: toggle **T3 Connect** off and on in **Settings → Sharing & access**, or run `t3 connect link` and restart the server.
 
 ## This device can't reach T3 Connect
 
@@ -65,7 +66,7 @@ The issue is on the client device's network:
 
 ## The clock is off
 
-T3 Connect uses short-lived signed proofs. Enable automatic date and time on both the host and client device, then retry.
+T3 Connect uses short-lived signed proofs. Enable automatic date and time on both the host and client device. T3 Code reconnects by itself within about five minutes; **Retry now** is faster.
 
 ## The host runs an older T3 Code
 

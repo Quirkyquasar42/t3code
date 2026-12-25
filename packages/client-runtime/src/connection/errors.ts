@@ -39,8 +39,7 @@ export function isHostCredentialRefusal(error: ConnectionAttemptError): boolean 
   return (
     error._tag === "ConnectionBlockedError" &&
     error.hop === "server" &&
-    (error.reason === "authentication" || error.reason === "permission") &&
-    error.failureCause !== "clock_skew"
+    (error.reason === "authentication" || error.reason === "permission")
   );
 }
 
@@ -63,17 +62,24 @@ function relayProtectedError(error: RelayProtectedError): ConnectionAttemptError
   const traceId = error.traceId;
   switch (error._tag) {
     case "RelayAuthInvalidError":
+      // Nothing signals that a clock was corrected, so skew retries instead of blocking.
+      if (error.dpopFailureReason === "time_window") {
+        return new ConnectionTransientError({
+          reason: "relay-unavailable",
+          detail,
+          i18nMessage,
+          traceId,
+          hop: "relay",
+          failureCause: "clock_skew",
+        });
+      }
       return new ConnectionBlockedError({
         reason: "authentication",
         detail,
         i18nMessage,
         traceId,
         hop: "relay",
-        ...(error.dpopFailureReason === "time_window"
-          ? { failureCause: "clock_skew" }
-          : error.dpopFailureReason !== undefined
-            ? { failureCause: "dpop_proof_rejected" }
-            : {}),
+        ...(error.dpopFailureReason !== undefined ? { failureCause: "dpop_proof_rejected" } : {}),
       });
     case "RelayEnvironmentLinkProofExpiredError":
     case "RelayAgentActivityPublishProofExpiredError":
@@ -236,7 +242,7 @@ function mapEnvironmentAuthInvalidError(
   error: EnvironmentAuthInvalidError,
   via: "relay" | "direct",
   dpop: boolean,
-): ConnectionBlockedError {
+): ConnectionAttemptError {
   if (error.reason === "missing_credential") {
     return new ConnectionBlockedError({
       reason: "authentication",
@@ -267,23 +273,28 @@ function mapEnvironmentAuthInvalidError(
       failureCause: "session_revoked",
     });
   }
-  const failureCause =
-    error.dpopFailureReason === "time_window"
-      ? ("clock_skew" as const)
-      : error.dpopFailureReason !== undefined
-        ? ("dpop_proof_rejected" as const)
-        : undefined;
-  return new ConnectionBlockedError({
-    reason: "authentication",
+  const fields = {
     ...translatableDetail(
       ...(dpop || error.dpopFailureReason !== undefined
         ? dpopFailureText(msg("The environment credential is invalid."), error.dpopFailureReason)
         : [msg("The environment credential is invalid.")]),
     ),
     traceId: error.traceId,
-    hop: "server",
+    hop: "server" as const,
     via,
-    ...(failureCause === undefined ? {} : { failureCause }),
+  };
+  // Nothing signals that a clock was corrected, so skew retries instead of blocking.
+  if (error.dpopFailureReason === "time_window") {
+    return new ConnectionTransientError({
+      reason: "remote-unavailable",
+      ...fields,
+      failureCause: "clock_skew",
+    });
+  }
+  return new ConnectionBlockedError({
+    reason: "authentication",
+    ...fields,
+    ...(error.dpopFailureReason === undefined ? {} : { failureCause: "dpop_proof_rejected" }),
   });
 }
 

@@ -95,7 +95,9 @@ export function createManagedRelaySession(input: ManagedRelaySessionInput): Mana
     }
     // A read that outlived its timeout is left running, since it still fills
     // the cache, but later readers start a fresh one instead of joining it.
-    if (pendingToken && nowMillis - pendingToken.startedAtMillis < CLERK_TOKEN_READ_TIMEOUT_MS) {
+    // A negative age means the clock stepped back, so the read's real age is unknown.
+    const pendingAgeMillis = pendingToken ? nowMillis - pendingToken.startedAtMillis : -1;
+    if (pendingToken && pendingAgeMillis >= 0 && pendingAgeMillis < CLERK_TOKEN_READ_TIMEOUT_MS) {
       return await pendingToken.operation;
     }
 

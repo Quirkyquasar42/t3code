@@ -42,10 +42,12 @@ import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullReque
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -54,6 +56,7 @@ import {
   currentSession,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
+  isAuthorizationFailure,
   isLostTransportCause,
   request,
   requestInSession,
@@ -238,7 +241,8 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly resendAfterSocketLoss?: boolean;
   /**
    * Without a session, waits up to 15 seconds for the next one. Only for a sender that keeps the
-   * text until `onSent` and reports no failure before.
+   * text until `onSent` and reports no failure before. Once sent, `startTurn` stays pending and
+   * resends under the same command id until the server answers.
    */
   readonly waitForSession?: boolean;
   /** Called when the message leaves. Until then only this client has its text. */
@@ -409,18 +413,26 @@ const awaitSession = Effect.fn("EnvironmentCommands.awaitSession")(function* () 
   return yield* currentSession();
 });
 
+const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
+/** The command did not leave, or not past the permission check, so this says nothing of an earlier copy. */
+export const isUnsentCause = (cause: Cause.Cause<unknown>) =>
+  isAuthorizationFailure(cause) || isEnvironmentRpcUnavailable(Cause.squash(cause));
+
 const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLoss")(function* <
   A,
   E,
   R,
 >(attempt: Effect.Effect<A, E, R>) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  let lost: Exit.Exit<A, E> | undefined;
   for (let resends = 0; ; resends += 1) {
     const attemptSession = yield* SubscriptionRef.get(supervisor.session);
     const exit = yield* Effect.exit(attempt);
     if (Exit.isSuccess(exit)) return exit.value;
-    if (!isLostTransportCause(exit.cause) || resends >= MAX_LOST_TRANSPORT_RESENDS)
-      return yield* exit;
+    if (!isLostTransportCause(exit.cause))
+      return yield* lost !== undefined && isUnsentCause(exit.cause) ? lost : exit;
+    if (resends >= MAX_LOST_TRANSPORT_RESENDS) return yield* exit;
+    lost = exit;
     const replacement = yield* nextSession(supervisor, attemptSession);
     if (Option.isNone(replacement)) return yield* exit;
   }

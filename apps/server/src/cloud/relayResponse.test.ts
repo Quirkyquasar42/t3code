@@ -90,6 +90,56 @@ it.effect("retries an expired link proof but not a revoked bearer, both 401", ()
   }),
 );
 
+const relayDate = "Thu, 24 Dec 2026 12:00:00 GMT";
+const relayNow = Date.parse(relayDate);
+const refusedProof = (reason: string, date?: string) =>
+  response(
+    401,
+    { _tag: "RelayAuthInvalidError", code: "auth_invalid", reason, traceId: "trace-refused" },
+    date === undefined ? undefined : { date },
+  );
+
+it.effect.each([
+  { name: "61 s ahead of the relay", aheadSeconds: 61, retryable: true },
+  { name: "59 s ahead: the relay still accepts that proof", aheadSeconds: 59, retryable: false },
+  { name: "111 s behind the relay", aheadSeconds: -111, retryable: true },
+  { name: "109 s behind: the proof has not expired", aheadSeconds: -109, retryable: false },
+  { name: "in step with the relay", aheadSeconds: 0, retryable: false },
+])(
+  "a refused proof stamped by a clock $name is retryable: $retryable",
+  ({ aheadSeconds, retryable }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(relayNow + aheadSeconds * 1_000);
+      const error = yield* filterRelayResponse(refusedProof("not_authorized", relayDate), {
+        localClockProof: true,
+      }).pipe(Effect.mapError(relayRequestError), Effect.flip);
+
+      expect(error.rejection).toBe(retryable ? "unavailable" : "unauthorized");
+      expect(shouldRetryRelayRequest(error)).toBe(retryable);
+      if (retryable) {
+        expect(error.message).toContain("date and time");
+        expect(error.message).toContain(aheadSeconds > 0 ? "ahead of" : "behind");
+        expect(error.message).toContain("Trace ID: trace-refused");
+      }
+    }),
+);
+
+it.effect.each([
+  { name: "the request carries no proof stamped by this clock", reason: "not_authorized" },
+  { name: "the relay refused the bearer", reason: "invalid_bearer", localClockProof: true },
+  { name: "the response has no Date", reason: "not_authorized", localClockProof: true, bare: true },
+])("a 401 stays permanent on a skewed machine when $name", ({ reason, localClockProof, bare }) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(relayNow + 600_000);
+    const error = yield* filterRelayResponse(
+      refusedProof(reason, bare ? undefined : relayDate),
+      localClockProof ? { localClockProof } : undefined,
+    ).pipe(Effect.mapError(relayRequestError), Effect.flip);
+
+    expect(error.rejection).toBe("unauthorized");
+  }),
+);
+
 it.effect.each([
   { status: 403, attempts: 1 },
   { status: 429, attempts: 2 },

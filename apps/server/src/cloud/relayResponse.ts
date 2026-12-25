@@ -85,20 +85,78 @@ function recoveryHint(error: RelayProtectedError): string {
   }
 }
 
+// The relay takes a proof whose `iat` is at most 60 s ahead of its clock and whose `exp` passed at
+// most 60 s ago (relayJwt's `clockTolerance`). A proof this machine stamps expires 60 s after `iat`,
+// so a clock off by more than this gets every proof refused. The slow limit allows 10 s of round trip.
+const LOCAL_CLOCK_PROOF_MAX_AHEAD_MILLIS = 60_000;
+const LOCAL_CLOCK_PROOF_MAX_BEHIND_MILLIS = 110_000;
+
+/**
+ * How far this machine's clock is ahead of the relay's (negative: behind), read from the
+ * response's `Date`; `undefined` unless that is far enough for the relay to refuse its proofs.
+ */
+function proofRefusingClockSkewMillis(
+  response: HttpClientResponse.HttpClientResponse,
+  nowMillis: number,
+): number | undefined {
+  const relayDate = response.headers.date;
+  if (relayDate === undefined) return undefined;
+  const aheadMillis = nowMillis - Date.parse(relayDate);
+  if (!Number.isFinite(aheadMillis)) return undefined;
+  return aheadMillis > LOCAL_CLOCK_PROOF_MAX_AHEAD_MILLIS ||
+    aheadMillis < -LOCAL_CLOCK_PROOF_MAX_BEHIND_MILLIS
+    ? aheadMillis
+    : undefined;
+}
+
+function approximateSpan(millis: number): string {
+  const seconds = Math.round(millis / 1_000);
+  if (seconds < 120) return `${seconds} seconds`;
+  if (seconds < 7_200) return `${Math.round(seconds / 60)} minutes`;
+  if (seconds < 172_800) return `${Math.round(seconds / 3_600)} hours`;
+  return `${Math.round(seconds / 86_400)} days`;
+}
+
 export const filterRelayResponse = Effect.fn("cloud.filter_relay_response")(function* (
   response: HttpClientResponse.HttpClientResponse,
+  options?: {
+    /** The request carried a proof stamped by this machine's clock, not by a relay challenge. */
+    readonly localClockProof?: boolean;
+  },
 ) {
   if (response.status >= 200 && response.status < 300) return response;
   const decoded = yield* HttpClientResponse.schemaBodyJson(RelayProtectedError)(response).pipe(
     Effect.option,
   );
+  // The relay answers a refused proof and a revoked credential alike. While this machine's clock
+  // alone gets the proof refused, the answer says nothing about the link, so it is not permanent.
+  if (
+    options?.localClockProof === true &&
+    response.status === 401 &&
+    Option.isSome(decoded) &&
+    decoded.value._tag === "RelayAuthInvalidError" &&
+    decoded.value.reason === "not_authorized"
+  ) {
+    const aheadMillis = proofRefusingClockSkewMillis(response, yield* Clock.currentTimeMillis);
+    if (aheadMillis !== undefined) {
+      const { traceId } = decoded.value;
+      yield* Effect.logWarning(
+        "T3 Connect refused a request because this machine's clock disagrees with the relay's. Correct this machine's date and time.",
+        { clockAheadOfRelaySeconds: Math.round(aheadMillis / 1_000), traceId },
+      );
+      return yield* new RelayRequestError({
+        rejection: "unavailable",
+        description: `T3 Connect refused this request because this machine's clock is about ${approximateSpan(Math.abs(aheadMillis))} ${aheadMillis > 0 ? "ahead of" : "behind"} the relay's. Correct this machine's date and time, then retry. Trace ID: ${traceId}.`,
+      });
+    }
+  }
   const ray = response.headers["cf-ray"];
   const requestId = ray && /^[a-zA-Z0-9-]{1,128}$/.test(ray) ? ` Cloudflare Ray ID: ${ray}.` : "";
   const description = Option.isSome(decoded)
     ? `T3 Connect: ${decoded.value.message}. ${recoveryHint(decoded.value)} Trace ID: ${decoded.value.traceId}.`
     : `T3 Connect relay returned HTTP ${response.status} without a recognized error response. Check relay access and any proxy or firewall restrictions, then restart T3 Code.${requestId}`;
 
-  // Only a schema-decoded expired-proof 401 is retryable for clock skew; every other 401 is permanent.
+  // A schema-decoded expired-proof 401 is retryable for clock skew; every other remaining 401 is permanent.
   if (
     response.status === 401 &&
     Option.isSome(decoded) &&

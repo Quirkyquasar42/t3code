@@ -96,10 +96,12 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
   [`PrivateNetworkListener`](../../apps/server/src/environment/PrivateNetworkListener.ts) serves the
   same port on this machine's LAN and tailnet addresses and nowhere else. On a Linux VM it serves
   only the tailnet: a provider can put other customers on the VM's private network, and not every
-  provider answers the metadata check that recognizes a cloud. The server's own host
-  stays loopback: session cookies, pairing URLs, and the auth policy follow that value, so widening
-  it instead would sign browsers out. An explicit `T3CODE_HOST` turns this off; `T3CODE_LAN=false`
-  does not, because every new service is installed with it.
+  provider answers the metadata check that recognizes a cloud. A Cloudflare Mesh or other VPN
+  adapter stays closed there too: opening the port on another network is the owner's choice, and
+  [the user guide](../user/cloudflare-mesh.md#linux-and-cloud-virtual-machines) says how. The
+  server's own host stays loopback: session cookies, pairing URLs, and the auth policy follow that
+  value, so widening it instead would sign browsers out. An explicit `T3CODE_HOST` turns this off;
+  `T3CODE_LAN=false` does not, because every new service is installed with it.
 - **Anti-hijack and anti-SSRF rules.** Managed tunnels expose only the server's own loopback HTTP
   origin (ignoring caller-supplied origins). The relay refuses to relink an active environment ID
   under a different key until unlinked, resolves endpoints only from its own managed allocations,

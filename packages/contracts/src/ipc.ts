@@ -466,6 +466,80 @@ export const DesktopSshPasswordPromptCancelledResultSchema = Schema.Struct({
   message: Schema.String,
 });
 
+/** Why ssh could not reach a host, or lost it, before any authentication verdict. */
+export const DESKTOP_SSH_CONNECT_FAILURE_KINDS = [
+  "blocked-on-device",
+  "unreachable",
+  "timeout",
+  "refused",
+  "dns",
+  "dropped",
+] as const;
+export type DesktopSshConnectFailureKind = (typeof DESKTOP_SSH_CONNECT_FAILURE_KINDS)[number];
+
+/** This device's Cloudflare One Client, as `warp-cli status` reports it. */
+export type DesktopCloudflareOneStatus = "connected" | "not-connected";
+
+export interface DesktopSshConnectFailure {
+  readonly kind: DesktopSshConnectFailureKind;
+  /** Absent when the client is not installed or its status is unknown. */
+  readonly cloudflareOne?: DesktopCloudflareOneStatus | undefined;
+}
+
+export type DesktopSshAuthCancelReason = "user" | "timeout";
+
+// Only an error's message survives Electron IPC and contextBridge, so typed SSH failures
+// travel as a marker at its start. A marker deeper in the text is remote output, not ours.
+const IPC_ERROR_PREFIX = /^(?:Error invoking remote method '[^']*': )?(?:\w*Error: )?/u;
+const SSH_CONNECT_FAILURE_MARKER = new RegExp(
+  `^\\[ssh_connect:(${DESKTOP_SSH_CONNECT_FAILURE_KINDS.join("|")})\\] (?:\\[cloudflare_one:(connected|not-connected)\\] )?`,
+  "u",
+);
+const SSH_AUTH_CANCELLED_MARKER = /^\[ssh_auth_cancelled:(user|timeout)\] /u;
+
+export const formatSshConnectFailure = (
+  failure: DesktopSshConnectFailure,
+  message: string,
+): string => {
+  const cloudflareOne = failure.cloudflareOne ? `[cloudflare_one:${failure.cloudflareOne}] ` : "";
+  return `[ssh_connect:${failure.kind}] ${cloudflareOne}${message}`;
+};
+
+/** `message` comes back without the marker and without the prefixes Electron IPC adds. */
+export const parseSshConnectFailure = (
+  message: string,
+): { readonly failure: DesktopSshConnectFailure | null; readonly message: string } => {
+  const text = message.replace(IPC_ERROR_PREFIX, "");
+  const marker = SSH_CONNECT_FAILURE_MARKER.exec(text);
+  if (!marker) return { failure: null, message: text };
+  const kind = marker[1] as DesktopSshConnectFailureKind;
+  const cloudflareOne = marker[2] as DesktopCloudflareOneStatus | undefined;
+  return {
+    failure: cloudflareOne ? { kind, cloudflareOne } : { kind },
+    message: text.slice(marker[0].length),
+  };
+};
+
+/** Marks an SSH password prompt that ended without an answer, so callers need not search for "cancel". */
+export const formatSshAuthCancelled = (
+  reason: DesktopSshAuthCancelReason,
+  message: string,
+): string => `[ssh_auth_cancelled:${reason}] ${message}`;
+
+/** `reason` is null for any other error. `message` is cleaned as in `parseSshConnectFailure`. */
+export const parseSshAuthCancelled = (
+  message: string,
+): { readonly reason: DesktopSshAuthCancelReason | null; readonly message: string } => {
+  const text = message.replace(IPC_ERROR_PREFIX, "");
+  const marker = SSH_AUTH_CANCELLED_MARKER.exec(text);
+  return marker
+    ? {
+        reason: marker[1] as DesktopSshAuthCancelReason,
+        message: text.slice(marker[0].length),
+      }
+    : { reason: null, message: text };
+};
+
 export const DesktopSshEnvironmentEnsureOptionsSchema = Schema.Struct({
   issuePairingToken: Schema.optionalKey(Schema.Boolean),
   claimTunnel: Schema.optionalKey(Schema.Boolean),
@@ -1168,6 +1242,8 @@ export interface DesktopBridge {
   setNotificationBadge: (badge: { count: number; image: string | null }) => Promise<void>;
   onNotificationBadgeClear: (listener: () => void) => () => void;
   onSystemResume: (listener: () => void) => () => void;
+  /** This machine's network interfaces or addresses changed; absent in older desktop builds. */
+  onNetworkChanged?: (listener: () => void) => () => void;
   onTrackpadScrollBegin: (listener: () => void) => () => void;
   onTrackpadScrollEnd: (listener: () => void) => () => void;
   /**

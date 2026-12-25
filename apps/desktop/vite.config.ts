@@ -6,6 +6,11 @@ import { defaultInclude, defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
 
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
+import {
+  DESKTOP_FLAVOR_ENV,
+  desktopFlavorStamp,
+  resolveDesktopFlavor,
+} from "../../scripts/lib/desktop-flavor.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { testWorkerLimit } from "../../packages/shared/src/testing/workerLimit.ts";
 
@@ -33,6 +38,9 @@ const connectConfig: DesktopBridge["connectConfig"] =
 const publicConfigDefine = {
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
   __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
+  __T3CODE_BUILD_DESKTOP_FLAVOR__: JSON.stringify(
+    desktopFlavorStamp(resolveDesktopFlavor(process.env[DESKTOP_FLAVOR_ENV])),
+  ),
 };
 
 // vp pack uses Rolldown directly, without Vite's ?raw loader.

@@ -19,6 +19,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
+import { DESKTOP_FLAVORS } from "../../../../scripts/lib/desktop-flavor.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
@@ -348,7 +349,140 @@ describe("DesktopUpdates", () => {
     }).pipe(Effect.provide(TestClock.layer()));
   });
 
-  it.effect("keeps an offered update and retries once when a poll fails", () => {
+  it.effect.each([
+    { failure: "net::ERR_NETWORK_CHANGED", sleeps: false, downloads: 4 },
+    { failure: "net::ERR_CONNECTION_RESET", sleeps: true, downloads: 4 },
+    { failure: "net::ERR_CONNECTION_RESET", sleeps: false, downloads: 1 },
+    { failure: "sha512 checksum mismatch", sleeps: true, downloads: 1 },
+  ])(
+    "counts a failed background download unless sleep or a network change cut it off ($failure, sleeps: $sleeps)",
+    ({ failure, sleeps, downloads }) => {
+      const version = "1.2.4";
+      const harness = makeHarness({
+        platform: "win32",
+        checkForUpdates: Effect.sync(() => harness.emit("update-available", { version })),
+        downloadUpdate: Effect.suspend(() => {
+          if (harness.downloadCount() === 4) {
+            return Effect.sync(() => harness.emit("update-downloaded", { version }));
+          }
+          if (sleeps) harness.emit("suspend");
+          return Effect.fail(
+            new ElectronUpdater.ElectronUpdaterDownloadUpdateError({
+              channel: "latest",
+              cause: new Error(failure),
+            }),
+          );
+        }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          yield* TestClock.adjust("15 seconds");
+          assert.equal(harness.downloadCount(), 1);
+          for (let wake = 0; wake < 3; wake++) {
+            harness.emit("resume");
+            yield* TestClock.adjust("15 seconds");
+          }
+          assert.equal(harness.downloadCount(), downloads);
+          assert.equal(
+            (yield* updates.getState).downloadedVersion,
+            downloads === 4 ? version : null,
+          );
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
+
+  it.effect("stops downloading in the background when every attempt is cut off", () => {
+    const harness = makeHarness({
+      platform: "win32",
+      checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: "1.2.4" })),
+      downloadUpdate: Effect.fail(
+        new ElectronUpdater.ElectronUpdaterDownloadUpdateError({
+          channel: "latest",
+          cause: new Error("net::ERR_NETWORK_CHANGED"),
+        }),
+      ),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        yield* TestClock.adjust("3 days");
+        // Five interruptions are free; the usual two attempts follow.
+        assert.equal(harness.downloadCount(), 7);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("keeps checking after a wake until the network is back", () => {
+    let online = true;
+    const harness = makeHarness({
+      checkForUpdates: Effect.suspend(() =>
+        online
+          ? Effect.void
+          : Effect.fail(
+              new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+                channel: null,
+                cause: new Error("net::ERR_NAME_NOT_RESOLVED"),
+              }),
+            ),
+      ),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 1);
+
+        online = false;
+        harness.emit("resume");
+        yield* TestClock.adjust("15 seconds");
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(harness.checkCount(), 3);
+        yield* TestClock.adjust("4 minutes");
+        assert.equal(harness.checkCount(), 4);
+
+        // Another wake does not wait out the backoff of the one before it.
+        harness.emit("resume");
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 5);
+
+        online = true;
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(harness.checkCount(), 6);
+        yield* TestClock.adjust("30 minutes");
+        assert.equal(harness.checkCount(), 6);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("leaves a lasting outage to the hourly check after a few retries", () => {
+    const harness = makeHarness({
+      checkForUpdates: Effect.fail(
+        new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+          channel: null,
+          cause: new Error("net::ERR_INTERNET_DISCONNECTED"),
+        }),
+      ),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        yield* TestClock.adjust("59 minutes");
+        assert.equal(harness.checkCount(), 5);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("keeps an offered update and stops retrying once a check succeeds", () => {
     let online = true;
     const harness = makeHarness({
       checkForUpdates: Effect.suspend(() =>
@@ -1036,6 +1170,25 @@ describe("describeUpdateErrorCause", () => {
       "404 Not Found",
     );
   });
+});
+
+// The harness has a feed; without the flavor this app checks it and installs what it finds.
+it.effect("never checks or installs updates in a side-by-side flavor", () => {
+  const harness = makeHarness({ flavor: DESKTOP_FLAVORS.t3sq });
+
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const updates = yield* DesktopUpdates.DesktopUpdates;
+      const desktopState = yield* DesktopState.DesktopState;
+      yield* updates.configure;
+      yield* TestClock.adjust("10 minutes");
+
+      assert.equal((yield* updates.getState).status, "disabled");
+      assert.isFalse(yield* Ref.get(desktopState.canInstallUpdates));
+      assert.isFalse((yield* updates.check("menu")).checked);
+      assert.equal(harness.checkCount(), 0);
+    }),
+  ).pipe(Effect.provide(harness.layer));
 });
 
 describe("DesktopUpdates under a managed policy", () => {

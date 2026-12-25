@@ -73,9 +73,12 @@ const CHANNEL_CHANGE_RETRY_DELAY = Duration.seconds(1);
 const CHANNEL_CHANGE_RETRIES = 30;
 const AUTO_UPDATE_STARTUP_DELAY = "15 seconds";
 const AUTO_UPDATE_POLL_INTERVAL = "1 hour";
-const AUTO_UPDATE_RETRY_DELAY = "2 minutes";
+// Spread over half an hour; the hourly poll takes over from there.
+const AUTO_UPDATE_RETRY_DELAYS = ["2 minutes", "4 minutes", "8 minutes", "16 minutes"] as const;
 const DOWNLOAD_RETRY_DELAY_MS = 24 * 60 * 60_000;
 const DOWNLOAD_HISTORY_LIMIT = 8;
+// Each retry can transfer the whole release again, so a link that never settles must stop costing data.
+const FREE_DOWNLOAD_INTERRUPTIONS = 5;
 const UPDATE_CHECK_WAIT = Duration.seconds(90);
 // The Windows installer can take over a minute to replace the app (Defender scans the payload), and
 // an old-version launch in that window is not a failed install.
@@ -114,9 +117,12 @@ const decodeInstallRecord = Schema.decodeUnknownEffect(DesktopUpdateInstallRecor
 const encodeInstallRecord = Schema.encodeEffect(DesktopUpdateInstallRecord);
 
 // A null retry time means both attempts were used. Only an explicit retry can try again.
-const DownloadAttempts = Schema.fromJsonString(
-  Schema.Array(Schema.Struct({ version: Schema.String, retryAt: Schema.NullOr(Schema.Number) })),
-);
+const DownloadAttempt = Schema.Struct({
+  version: Schema.String,
+  retryAt: Schema.NullOr(Schema.Number),
+});
+type DownloadAttempt = typeof DownloadAttempt.Type;
+const DownloadAttempts = Schema.fromJsonString(Schema.Array(DownloadAttempt));
 const decodeDownloadAttempts = Schema.decodeUnknownOption(DownloadAttempts);
 const encodeDownloadAttempts = Schema.encodeEffect(DownloadAttempts);
 
@@ -316,6 +322,19 @@ export function describeUpdateErrorCause(cause: unknown): string {
   }
 }
 
+/** Whether sleep or a network change cut a download off, which says nothing about the release. */
+function isDownloadInterruption(cause: unknown, slept: boolean): boolean {
+  const description = describeUpdateErrorCause(cause);
+  return (
+    /net::ERR_(?:NETWORK_CHANGED|NETWORK_IO_SUSPENDED|INTERNET_DISCONNECTED)\b/.test(description) ||
+    // Sleep also drops the connection in ways that a failing server or proxy can.
+    (slept &&
+      /net::ERR_(?:CONNECTION_|TIMED_OUT|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE)|Request timed out|Request has been aborted/.test(
+        description,
+      ))
+  );
+}
+
 function parseAppUpdateYml(raw: string): Effect.Effect<Option.Option<AppUpdateYmlConfig>> {
   const entries: Record<string, string> = {};
   for (const line of raw.split("\n")) {
@@ -448,6 +467,8 @@ export const make = Effect.gen(function* () {
   const lastLoggedDownloadMilestoneRef = yield* Ref.make(-1);
   const notAppliedVersionRef = yield* Ref.make(Option.none<string>());
   let previousInstallTarget: string | undefined;
+  let sleepEvents = 0;
+  const downloadInterruptions = new Map<string, number>();
   const downloadedFileRef = yield* Ref.make(Option.none<string>());
   // The release a track switch's database check cleared. A build crosses to another track only
   // through such a switch, and never below that release: version order alone cannot tell whether
@@ -531,6 +552,12 @@ export const make = Effect.gen(function* () {
     ));
 
   const resolveDisabledReason = Effect.sync(() => {
+    // Any feed this app could find is the official app's.
+    if (environment.flavor) {
+      return Option.some(
+        `${environment.flavor.displayName} does not update itself. Install a newer build.`,
+      );
+    }
     return Option.fromNullishOr(
       getAutoUpdateDisabledReason({
         policy,
@@ -737,7 +764,15 @@ export const make = Effect.gen(function* () {
   const updateRestartMarkerDir = environment.path.join(environment.baseDir, "runtime");
 
   const updateDownloadAttempts = Effect.fn("desktop.updates.updateDownloadAttempts")(
-    function* (path: string, version: string, action: "background" | "explicit" | "complete") {
+    function* (
+      path: string,
+      version: string,
+      action:
+        | "background"
+        | "explicit"
+        | "complete"
+        | { readonly restore: DownloadAttempt | undefined },
+    ) {
       const attempts = yield* fileSystem.readFileString(path).pipe(
         Effect.map(decodeDownloadAttempts),
         Effect.catchIf(
@@ -748,33 +783,35 @@ export const make = Effect.gen(function* () {
       );
       const previous = attempts.find((attempt) => attempt.version === version);
       const remaining = attempts.filter((attempt) => attempt.version !== version);
-      if (action !== "complete") {
+      if (typeof action === "object") {
+        if (action.restore) remaining.unshift(action.restore);
+      } else if (action !== "complete") {
         const now = DateTime.toEpochMillis(yield* DateTime.now);
         if (
           action === "background" &&
           previous &&
           (previous.retryAt === null || now < previous.retryAt)
         ) {
-          return false;
+          return { recorded: false, previous };
         }
         // A lagging mirror can alternate between failed offers. Keep each one's retry budget.
         remaining.unshift({ version, retryAt: previous ? null : now + DOWNLOAD_RETRY_DELAY_MS });
       }
       if (remaining.length === 0) {
         yield* fileSystem.remove(path, { force: true });
-        return true;
+        return { recorded: true, previous };
       }
       yield* fileSystem.makeDirectory(updateRestartMarkerDir, { recursive: true });
       const contents = yield* encodeDownloadAttempts(remaining.slice(0, DOWNLOAD_HISTORY_LIMIT));
       yield* fileSystem.writeFileString(`${path}.tmp`, contents);
       yield* fileSystem.rename(`${path}.tmp`, path);
-      return true;
+      return { recorded: true, previous };
     },
     (effect) =>
       effect.pipe(
         Effect.catch((error) =>
           logUpdaterWarning("Could not track the update download.", { errorTag: error._tag }).pipe(
-            Effect.as(false),
+            Effect.as({ recorded: false, previous: undefined }),
           ),
         ),
       ),
@@ -814,6 +851,8 @@ export const make = Effect.gen(function* () {
 
     const offered = yield* Ref.get(updateStateRef);
     let state = offered;
+    const sleepEventsBefore = sleepEvents;
+    let undoAttempt: Effect.Effect<unknown> = Effect.void;
     return yield* Effect.gen(function* () {
       if (source === "explicit") {
         // electron-updater downloads what its last check found, which can be hours old.
@@ -855,9 +894,18 @@ export const make = Effect.gen(function* () {
         `desktop-update-download-${state.channel}`,
       );
       // Record before transferring bytes. A quit or crash can skip every failure handler.
-      const recorded = yield* updateDownloadAttempts(attemptPath, state.availableVersion, source);
-      if (!recorded && source === "background") {
+      const version = state.availableVersion;
+      const attempt = yield* updateDownloadAttempts(attemptPath, version, source);
+      if (!attempt.recorded && source === "background") {
         return { accepted: false, completed: false };
+      }
+      if (attempt.recorded) {
+        undoAttempt = Effect.suspend(() => {
+          const interruptions = (downloadInterruptions.get(version) ?? 0) + 1;
+          if (interruptions > FREE_DOWNLOAD_INTERRUPTIONS) return Effect.void;
+          downloadInterruptions.set(version, interruptions);
+          return updateDownloadAttempts(attemptPath, version, { restore: attempt.previous });
+        });
       }
       yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
       yield* electronUpdater.setDisableDifferentialDownload(
@@ -873,6 +921,9 @@ export const make = Effect.gen(function* () {
         ElectronUpdaterDownloadUpdateError: Effect.fn("desktop.updates.handleDownloadFailure")(
           function* (error) {
             const cause = describeUpdateErrorCause(error.cause);
+            if (isDownloadInterruption(error.cause, sleepEvents !== sleepEventsBefore)) {
+              yield* undoAttempt;
+            }
             yield* updateState((current) =>
               reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
             );
@@ -1281,16 +1332,21 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  // A check can fire before the network is back, as right after a wake. It gets one retry.
+  // A check can fire before the network is back, as right after a wake, so a failed one is retried.
+  // `awaitRetry` waits out the delay and reports whether a new wake cut it short.
   const pollForUpdates = Effect.fn("desktop.updates.pollForUpdates")(function* (
     poller: DesktopUpdatePollerError["poller"],
+    awaitRetry: (delay: Duration.Input) => Effect.Effect<boolean>,
   ) {
     if (!(yield* checkForUpdates(poller))) return;
-    if (yield* Ref.get(lastCheckFailedRef)) {
-      yield* Effect.sleep(AUTO_UPDATE_RETRY_DELAY);
-      if (!(yield* Ref.get(lastCheckFailedRef))) return;
-      if (!(yield* checkForUpdates(`${poller}-retry`)) || (yield* Ref.get(lastCheckFailedRef)))
-        return;
+    let retries = 0;
+    while (yield* Ref.get(lastCheckFailedRef)) {
+      const delay = AUTO_UPDATE_RETRY_DELAYS[retries];
+      if (delay === undefined) return;
+      const woke = yield* awaitRetry(delay);
+      retries = woke ? 0 : retries + 1;
+      if (!woke && !(yield* Ref.get(lastCheckFailedRef))) return;
+      if (!(yield* checkForUpdates(woke ? poller : `${poller}-retry`))) return;
     }
     const state = yield* Ref.get(updateStateRef);
     if (state.status !== "available" || state.availableVersion === previousInstallTarget) return;
@@ -1313,8 +1369,10 @@ export const make = Effect.gen(function* () {
   const forkPoller = (
     poller: DesktopUpdatePollerError["poller"],
     schedule: (poll: Effect.Effect<void>) => Effect.Effect<unknown>,
+    awaitRetry: (delay: Duration.Input) => Effect.Effect<boolean> = (delay) =>
+      Effect.sleep(delay).pipe(Effect.as(false)),
   ) =>
-    schedule(pollForUpdates(poller)).pipe(
+    schedule(pollForUpdates(poller, awaitRetry)).pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) {
           return Effect.void;
@@ -1338,15 +1396,24 @@ export const make = Effect.gen(function* () {
     );
     // A machine that slept through releases checks when it wakes, not at the next interval.
     const resumes = yield* Queue.sliding<void>(1);
+    yield* powerMonitor.onSimpleEvent("suspend", () => {
+      sleepEvents += 1;
+    });
     yield* powerMonitor.onSimpleEvent("resume", () => {
+      sleepEvents += 1;
       Queue.offerUnsafe(resumes, undefined);
     });
-    yield* forkPoller("resume", (poll) =>
-      Queue.take(resumes).pipe(
-        Effect.andThen(Effect.sleep(AUTO_UPDATE_STARTUP_DELAY)),
-        Effect.andThen(poll),
-        Effect.forever,
-      ),
+    const nextResume = Queue.take(resumes);
+    const settle = Effect.sleep(AUTO_UPDATE_STARTUP_DELAY);
+    yield* forkPoller(
+      "resume",
+      (poll) => nextResume.pipe(Effect.andThen(settle), Effect.andThen(poll), Effect.forever),
+      (delay) =>
+        nextResume.pipe(
+          Effect.timeoutOption(delay),
+          Effect.map(Option.isSome),
+          Effect.tap((woke) => (woke ? settle : Effect.void)),
+        ),
     );
   }).pipe(Effect.withSpan("desktop.updates.startPollers"));
 

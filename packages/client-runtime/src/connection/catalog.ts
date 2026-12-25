@@ -31,6 +31,11 @@ export class BearerConnectionProfile extends Schema.TaggedClass<BearerConnection
      */
     network: Schema.optionalKey(Schema.Literal("tailscale")),
     /**
+     * The host found this address on a VPN tunnel adapter. A new key, not a `network` value: an
+     * older client discards the whole catalog when it meets a value it does not know.
+     */
+    vpn: Schema.optionalKey(Schema.Literal(true)),
+    /**
      * Paired with a code minted over T3 Connect. The session is the host's own, but this device
      * holds it for the signed-in account, so signing out or switching accounts removes it.
      */

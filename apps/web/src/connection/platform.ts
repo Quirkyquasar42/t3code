@@ -17,6 +17,7 @@ import {
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
+  sshPreparationFailure,
   sshTargetKey,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
@@ -31,6 +32,7 @@ import {
   type DesktopEnvironmentBootstrap,
   type DesktopSshEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
+  parseSshAuthCancelled,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
 } from "@t3tools/contracts/ipc";
 import * as Clock from "effect/Clock";
@@ -124,7 +126,7 @@ const networkPathChanges = Stream.callback<"network-changed">((queue) =>
   ).pipe(Effect.asVoid),
 );
 
-const layerWakeups = Layer.effect(
+export const layerWakeups = Layer.effect(
   Wakeups.ConnectionWakeups,
   Stream.mergeAll(
     [
@@ -134,6 +136,17 @@ const layerWakeups = Layer.effect(
           Effect.sync(() =>
             window.desktopBridge?.onSystemResume?.(() => {
               Queue.offerUnsafe(queue, "application-active-long");
+            }),
+          ),
+          (unsubscribe) => Effect.sync(() => unsubscribe?.()),
+        ).pipe(Effect.asVoid),
+      ),
+      // The desktop app already limits this to one signal per new address, so it is not debounced here.
+      Stream.callback<"network-changed">((queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() =>
+            window.desktopBridge?.onNetworkChanged?.(() => {
+              Queue.offerUnsafe(queue, "network-changed");
             }),
           ),
           (unsubscribe) => Effect.sync(() => unsubscribe?.()),
@@ -200,22 +213,37 @@ export function currentClientMetadata() {
   });
 }
 
+// What desktop builds from before the typed marker throw for an unanswered prompt. Only the whole
+// text counts: every other failure arrives as "Error invoking remote method ...", so ssh output or a
+// remote log that mentions a cancel cannot match.
+const UNMARKED_SSH_PROMPT_UNANSWERED =
+  /^SSH (?:authentication (?:cancelled(?: for [^\n]+)?|timed out for [^\n]+|was cancelled because the app window closed)|password prompt service stopped)\.$/u;
+
 function sshPreparationError(cause: unknown) {
   const message = cause instanceof Error ? cause.message : String(cause);
-  if (message.toLowerCase().includes("cancel")) {
+  const unanswered = parseSshAuthCancelled(message);
+  // A prompt that timed out blocks like a cancelled one: retrying on a timer would open it again.
+  if (unanswered.reason !== null || UNMARKED_SSH_PROMPT_UNANSWERED.test(message)) {
     return new ConnectionBlockedError({
       reason: "authentication",
-      detail: message,
+      detail: unanswered.message,
     });
   }
-  return new ConnectionTransientError({
-    reason: "remote-unavailable",
-    ...translatableDetail(msg`Could not prepare the SSH environment: ${{ message }}`),
-  });
+  return sshPreparationFailure(message);
 }
 
-// IPC keeps running after its waiter is interrupted. A retry can adopt only
-// that interrupted waiter's unfinished setup.
+// A saved token needs no pairing credential, so a pairing must never adopt a "reuse" setup.
+const SSH_SETUP_OPTIONS = {
+  pair: { issuePairingToken: true },
+  "pair-and-claim": { issuePairingToken: true, claimTunnel: true },
+  reuse: { issuePairingToken: false },
+} as const;
+
+type SshSetupMode = keyof typeof SSH_SETUP_OPTIONS;
+
+// IPC keeps running after its waiter is interrupted, and the desktop app runs one setup per
+// host at a time. A retry adopts that interrupted waiter's unfinished setup instead of
+// queueing another behind it.
 const pendingSshSetups = new Map<
   string,
   { readonly promise: Promise<DesktopSshEnvironmentBootstrap>; signal: AbortSignal }
@@ -227,27 +255,24 @@ const releaseSshTunnelClaim = (bridge: DesktopBridge, claim: string) =>
     catch: sshPreparationError,
   }).pipe(Effect.ignore({ log: "Warn" }));
 
-const sshSetupKey = (target: DesktopSshEnvironmentTarget, claimTunnel: boolean) =>
-  `${claimTunnel}:${sshTargetKey(target)}`;
+const sshSetupKey = (target: DesktopSshEnvironmentTarget, mode: SshSetupMode) =>
+  `${mode}:${sshTargetKey(target)}`;
 
 const ensureDesktopSshEnvironment = (
   bridge: DesktopBridge,
   target: DesktopSshEnvironmentTarget,
-  claimTunnel: boolean,
+  mode: SshSetupMode,
 ) =>
   Effect.tryPromise({
     try: (signal) => {
-      const key = sshSetupKey(target, claimTunnel);
+      const key = sshSetupKey(target, mode);
       const pending = pendingSshSetups.get(key);
       if (pending?.signal.aborted) {
         pending.signal = signal;
         return pending.promise;
       }
       const setup = {
-        promise: bridge.ensureSshEnvironment(target, {
-          issuePairingToken: true,
-          ...(claimTunnel ? { claimTunnel } : {}),
-        }),
+        promise: bridge.ensureSshEnvironment(target, SSH_SETUP_OPTIONS[mode]),
         signal,
       };
       pendingSshSetups.set(key, setup);
@@ -275,7 +300,9 @@ export const provisionDesktopSshEnvironment = Effect.fn(
 ) {
   return yield* Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* () {
-      const bootstrap = yield* restore(ensureDesktopSshEnvironment(bridge, target, claimTunnel));
+      const bootstrap = yield* restore(
+        ensureDesktopSshEnvironment(bridge, target, claimTunnel ? "pair-and-claim" : "pair"),
+      );
       const claim = bootstrap.tunnelClaim;
       const provisioned = yield* restore(
         authenticateDesktopSshEnvironment(bridge, bootstrap, expectedEnvironmentId),
@@ -362,19 +389,16 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
       readonly bearerToken?: string;
     },
   ) {
-    const m = yield* Effect.promise(() => getMessages());
     const bearerToken = input.bearerToken;
     if (bearerToken !== undefined) {
-      const bootstrap = yield* Effect.tryPromise({
-        try: () => bridge.ensureSshEnvironment(input.target, { issuePairingToken: false }),
-        catch: sshPreparationError,
-      });
+      const bootstrap = yield* ensureDesktopSshEnvironment(bridge, input.target, "reuse");
       // Check identity before sending saved credentials or pairing.
       const descriptor = yield* Effect.tryPromise({
         try: () => bridge.fetchSshEnvironmentDescriptor(bootstrap.httpBaseUrl),
         catch: sshPreparationError,
       });
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
+        const m = yield* Effect.promise(() => getMessages());
         return yield* new ConnectionBlockedError({
           reason: "configuration",
           detail: m(
@@ -403,6 +427,24 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
     return { bootstrap: provisioned.bootstrap, bearerToken: provisioned.bearerToken };
   },
 );
+
+export const disconnectDesktopSshEnvironment = Effect.fn(
+  "web.connectionPlatform.ssh.disconnectDesktop",
+)(function* (bridge: DesktopBridge, target: DesktopSshEnvironmentTarget) {
+  // The desktop app closes the tunnel after any setup still running, so none may be adopted.
+  for (const mode of Object.keys(SSH_SETUP_OPTIONS) as ReadonlyArray<SshSetupMode>) {
+    pendingSshSetups.delete(sshSetupKey(target, mode));
+  }
+  const m = yield* Effect.promise(() => getMessages());
+  yield* Effect.tryPromise({
+    try: () => bridge.disconnectSshEnvironment(target),
+    catch: (cause) =>
+      new ConnectionTransientError({
+        reason: "remote-unavailable",
+        detail: m(msg`Could not disconnect the SSH environment: ${{ cause: String(cause) }}`),
+      }),
+  });
+});
 
 const ANALYTICS_DEVICE_ID_KEY = "t3code:analytics-device-id";
 
@@ -501,21 +543,11 @@ const layerCapabilities = Layer.effectContext(
         return yield* prepareDesktopSshEnvironment(bridge, input);
       }),
       disconnect: Effect.fn("web.connectionPlatform.ssh.disconnect")(function* (target) {
-        const m = yield* Effect.promise(() => getMessages());
         const bridge = window.desktopBridge;
         if (bridge === undefined) {
           return;
         }
-        pendingSshSetups.delete(sshSetupKey(target, false));
-        pendingSshSetups.delete(sshSetupKey(target, true));
-        yield* Effect.tryPromise({
-          try: () => bridge.disconnectSshEnvironment(target),
-          catch: (cause) =>
-            new ConnectionTransientError({
-              reason: "remote-unavailable",
-              detail: m(msg`Could not disconnect the SSH environment: ${{ cause: String(cause) }}`),
-            }),
-        });
+        yield* disconnectDesktopSshEnvironment(bridge, target);
       }),
     });
 
@@ -694,11 +726,10 @@ export function isRejectedSecondaryBootstrap(
   signature: string,
   nowEpochMs: number,
 ): rejected is RejectedSecondaryBootstrap {
-  return (
-    rejected !== undefined &&
-    rejected.signature === signature &&
-    nowEpochMs < rejected.retryAtEpochMs
-  );
+  if (rejected === undefined || rejected.signature !== signature) return false;
+  // More than the delay still to wait means the wall clock was set back; retry now, not hours later.
+  const remainingMs = rejected.retryAtEpochMs - nowEpochMs;
+  return remainingMs > 0 && remainingMs <= rejected.delayMs;
 }
 
 export function nextRejectedSecondaryBootstrap(

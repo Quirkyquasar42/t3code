@@ -222,6 +222,66 @@ describe("Spec: Authenticated Environment HTTP Requests", () => {
     );
   });
 
+  it.effect("repeats a safe request once with a new proof when its proof was seen before", () => {
+    const relayHost = HttpAuth.host("env-http-relay-replay", {
+      httpBaseUrl: CURRENT_ORIGIN,
+      aliasOrigins: [PREVIOUS_ORIGIN],
+      dpopEnabled: true,
+    });
+    const directHost = HttpAuth.host("env-http-direct-replay", {
+      label: "Direct DPoP environment",
+      httpBaseUrl: DIRECT_ORIGIN,
+      dpopEnabled: true,
+    });
+    const replay = {
+      _tag: "EnvironmentAuthInvalidError",
+      code: "auth_invalid",
+      reason: "invalid_credential",
+      dpopFailureReason: "replay",
+      traceId: "trace-replay",
+    };
+
+    return Story.make({
+      name: "dpop-replay-repeats-safe-request-once",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: [relayHost, directHost],
+    })(
+      Story.Relay.linkHost(relayHost, { httpBaseUrl: CURRENT_ORIGIN }),
+      HttpAuth.respond(relayHost, "shell", { kind: "ok" }),
+      HttpAuth.fetch(relayHost, "shell"),
+      Story.Client.pair(directHost),
+      Story.Client.awaitConnected(directHost, { minGeneration: 1 }),
+      HttpAuth.expectDirectDpopPrepared(directHost),
+
+      ...(
+        [
+          [directHost, "current-prepared"],
+          [relayHost, "stale-relay"],
+        ] as const
+      ).flatMap(([host, auth]) => [
+        HttpAuth.respond(host, "shell", { kind: "reject-once-then-ok", rejection: replay }),
+        HttpAuth.fetch(host, "shell", { auth }),
+        HttpAuth.expectSuccess(SHELL),
+        HttpAuth.expectLastCall({
+          requestCount: 2,
+          relayConnects: 0,
+          tokenExchanges: 0,
+          distinctDpopProofs: true,
+        }),
+        HttpAuth.respond(host, "shell", { kind: "status", status: 401, body: replay }),
+        HttpAuth.fetch(host, "shell", { auth }),
+        HttpAuth.expectFailure(replay),
+        HttpAuth.expectLastCall({ requestCount: 2, relayConnects: 0, tokenExchanges: 0 }),
+      ]),
+
+      // The host may already have acted on the first copy of a POST.
+      HttpAuth.respond(directHost, "pr-diff", { kind: "status", status: 401, body: replay }),
+      HttpAuth.fetch(directHost, "pr-diff", { auth: "current-prepared" }),
+      HttpAuth.expectFailure({ _tag: "PullRequestDiffCredentialRejectedError" }),
+      HttpAuth.expectLastCall({ requestCount: 1, tokenExchanges: 0 }),
+    );
+  });
+
   it.effect("bypasses relay renewal and DPoP signing for cookie and bearer credentials", () => {
     const host = HttpAuth.host("env-http-cookie-bearer", {
       httpBaseUrl: CURRENT_ORIGIN,

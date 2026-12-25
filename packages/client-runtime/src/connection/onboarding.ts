@@ -358,6 +358,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       profile: new BearerConnectionProfile({
         ...paired.profile,
         ...(learned.network === undefined ? {} : { network: learned.network }),
+        ...(learned.vpn === undefined ? {} : { vpn: learned.vpn }),
         pairedOver: "t3-connect",
       }),
     });

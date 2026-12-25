@@ -65,7 +65,10 @@ export interface ConnectorFacts {
   /** The local origin that remote config routes the public hostname to. */
   readonly origin: string | null;
   readonly protocol: string | null;
-  /** When this tunnel last connected, or was configured if later. Restarts alone keep it. */
+  /**
+   * When this tunnel last connected, or was configured if later, as `ClockReading.monotonic`.
+   * Restarts alone keep it.
+   */
   readonly connectedOrConfiguredAt: Effect.Effect<number>;
 }
 
@@ -104,12 +107,36 @@ export class CloudManagedEndpointRuntime extends Context.Service<
   }
 >()("t3/cloud/ManagedEndpointRuntime/CloudManagedEndpointRuntime") {}
 
+/** Milliseconds on both clocks. Only `wall` can step back, and only `monotonic` can miss a sleep. */
+export interface ClockReading {
+  readonly wall: number;
+  readonly monotonic: number;
+}
+
+export const readClocks: Effect.Effect<ClockReading> = Effect.all({
+  wall: Clock.currentTimeMillis,
+  monotonic: Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos / 1_000_000n)),
+});
+
+/** Includes time the host slept, which the monotonic clock leaves out on some platforms. */
+const elapsedMillis = (since: ClockReading, now: ClockReading) =>
+  Math.max(now.wall - since.wall, now.monotonic - since.monotonic);
+
+/** How often a loop must read the clocks for `hostPaused` to tell a sleep from a late timer. */
+export const HOST_PAUSE_POLL = Duration.seconds(30);
+const HOST_PAUSE_AFTER_MS = 2 * Duration.toMillis(HOST_PAUSE_POLL);
+
+/** The host slept, or its clock stepped forward, since the last poll: time before it is no evidence. */
+export const hostPaused = (lastPoll: ClockReading, now: ClockReading) =>
+  elapsedMillis(lastPoll, now) >= HOST_PAUSE_AFTER_MS;
+
 interface ActiveConnector {
   readonly child: ChildProcessSpawner.ChildProcessHandle;
   readonly executable: RelayClient.AvailableRelayClient;
   readonly scope: Scope.Closeable;
   readonly configKey: string;
   readonly config: RelayManagedEndpointRuntimeConfig;
+  /** `ClockReading.monotonic` */
   readonly startedAtMillis: number;
   readonly registered: Deferred.Deferred<void>;
   readonly metricsAddress: Deferred.Deferred<string>;
@@ -130,7 +157,7 @@ const TUNNEL_AUTHORIZATION_FAILURES_BEFORE_RECOVERY = 4;
 // Unknown rejection wording can leave a dead tunnel unconnected; periodically request recovery.
 const CONNECTOR_REGISTRATION_TIMEOUT = Duration.minutes(3);
 // cloudflared resolves edges only at startup and can keep dialing stale addresses after a network change.
-const CONNECTOR_READINESS_INTERVAL = Duration.seconds(30);
+const CONNECTOR_READINESS_INTERVAL = HOST_PAUSE_POLL;
 const CONNECTOR_READINESS_REQUEST_TIMEOUT = Duration.seconds(5);
 const CONNECTOR_NOT_READY_CHECKS_BEFORE_RESTART = 6;
 const CONNECTOR_NOT_READY_CHECKS_MAX = 60;
@@ -189,7 +216,7 @@ function needsPinnedRelayClient(executable: RelayClient.RelayClientStatus): bool
 
 function classifyRelayClientOutput(
   line: string,
-): "connected" | "unregistered" | "warning" | "debug" {
+): "connected" | "unregistered" | "background" | "warning" | "debug" {
   if (/\bRegistered tunnel connection\b/iu.test(line)) {
     return "connected";
   }
@@ -200,6 +227,16 @@ function classifyRelayClientOutput(
     )
   ) {
     return "debug";
+  }
+  // Periodic lookups for private DNS routing and optional features. cloudflared keeps its last
+  // values, and beside a VPN client that handles DNS, such as Cloudflare One (WARP), they can
+  // fail for as long as the tunnel works.
+  if (
+    /\bERR\s+Failed to (?:(?:initialize|refresh) DNS local resolver|refresh feature selector)\b/u.test(
+      line,
+    )
+  ) {
+    return "background";
   }
   // cloudflared uses zerolog FTL/PNC for fatal/panic; classify them above debug too.
   if (/\b(?:ERR|WRN|FTL|PNC)\b/u.test(line)) {
@@ -350,7 +387,7 @@ export const make = Effect.gen(function* () {
   const savedHintRef = yield* Ref.make<"none" | "saved" | "suspect">(
     hasLiveFallback ? "saved" : "none",
   );
-  const quicStallsRef = yield* Ref.make<ReadonlyArray<number>>([]);
+  const quicStallsRef = yield* Ref.make<ReadonlyArray<ClockReading>>([]);
   const quicStartupFailuresRef = yield* Ref.make(0);
   let reconcileConfig: (
     config: RelayManagedEndpointRuntimeConfig | null,
@@ -460,6 +497,48 @@ export const make = Effect.gen(function* () {
     return null;
   }, Effect.uninterruptible);
 
+  // The relay recovery an exit requests can wait minutes, and fails while the relay is
+  // unreachable, so a restart that could not start the client also retries by itself. One loop
+  // at a time, at the crash-loop backoff, until a connector runs or none is wanted.
+  let respawnRetryRunning = false;
+  const retryFailedSpawn = Effect.fnUntraced(function* (status: CloudManagedEndpointRuntimeStatus) {
+    if (status.status !== "failed" || status.failure !== "spawn-failed") return;
+    if (respawnRetryRunning) return;
+    respawnRetryRunning = true;
+    const attempt = reconcileSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        const desiredConfig = yield* Ref.get(desiredConfigRef);
+        if (
+          !shutdownSignalReceived &&
+          desiredConfig?.providerKind === "cloudflare_tunnel" &&
+          (yield* Ref.get(activeRef)) === null
+        ) {
+          const retried = yield* reconcileConfig(desiredConfig);
+          if (retried.status === "failed" && retried.failure === "spawn-failed") return false;
+        }
+        respawnRetryRunning = false;
+        return true;
+      }),
+    );
+    const retry = Effect.gen(function* () {
+      let retryDelayMillis = RELAY_RESTART_BACKOFF_BASE_MS;
+      while (true) {
+        yield* Effect.logWarning("Relay client did not start; retrying", { retryDelayMillis });
+        yield* Effect.sleep(Duration.millis(retryDelayMillis));
+        if (yield* attempt) return;
+        retryDelayMillis = Math.min(retryDelayMillis * 2, RELAY_RESTART_BACKOFF_MAX_MS);
+      }
+    });
+    yield* Effect.interruptible(retry).pipe(
+      Effect.onError(() =>
+        Effect.sync(() => {
+          respawnRetryRunning = false;
+        }),
+      ),
+      Effect.forkIn(runtimeScope),
+    );
+  });
+
   const handoffConnector = (
     config: RelayManagedEndpointRuntimeConfig,
     detachPrevious: Effect.Effect<ActiveConnector | null>,
@@ -486,6 +565,7 @@ export const make = Effect.gen(function* () {
           }
           yield* stopConnector(previous);
           yield* offerRecovery(config);
+          yield* retryFailedSpawn(status);
         }
       }),
     );
@@ -553,7 +633,7 @@ export const make = Effect.gen(function* () {
       } else if (!registered) {
         yield* keepSuspectHint;
       }
-      const uptimeMillis = (yield* Clock.currentTimeMillis) - connector.startedAtMillis;
+      const uptimeMillis = (yield* readClocks).monotonic - connector.startedAtMillis;
       // Uptime alone is not stability: on a dead resolver cloudflared retries edge discovery past the threshold.
       const stable = uptimeMillis >= RELAY_RESTART_STABLE_UPTIME_MS && registered;
       // Back off outside the semaphore so config changes remain responsive; recheck config afterwards.
@@ -609,7 +689,7 @@ export const make = Effect.gen(function* () {
             tunnelName: connector.config.tunnelName,
           });
           yield* offerRecovery(connector.config);
-          yield* reconcileConfig(desiredConfig);
+          yield* retryFailedSpawn(yield* reconcileConfig(desiredConfig));
         }),
       );
     },
@@ -750,8 +830,17 @@ export const make = Effect.gen(function* () {
     const readyUrl = `http://${yield* Deferred.await(connector.metricsAddress)}/ready`;
     let notReadyChecks = 0;
     let lastReady: boolean | null = null;
+    let lastPoll = yield* readClocks;
     while (true) {
       yield* Effect.sleep(CONNECTOR_READINESS_INTERVAL);
+      const now = yield* readClocks;
+      if (hostPaused(lastPoll, now)) {
+        // cloudflared reconnects by itself after a wake. Give it the usual time, but not the
+        // longer one that restarts during an outage before the sleep built up.
+        notReadyChecks = 0;
+        yield* Ref.set(notReadyChecksBeforeRestartRef, CONNECTOR_NOT_READY_CHECKS_BEFORE_RESTART);
+      }
+      lastPoll = now;
       const status = yield* httpClient.get(readyUrl).pipe(
         Effect.map((response) => response.status),
         Effect.scoped,
@@ -870,7 +959,7 @@ export const make = Effect.gen(function* () {
   const observeConnectorOutput = (connector: ActiveConnector) => {
     let rejectedRegistrations = 0;
     let quicOutages: ReadonlyArray<{
-      readonly start: number;
+      readonly start: ClockReading;
       readonly indexes: ReadonlySet<string>;
     }> = [];
     // A timeout came after the last registration, so later timeouts continue that outage.
@@ -878,20 +967,22 @@ export const make = Effect.gen(function* () {
 
     const noteQuicStall = Effect.fnUntraced(function* (line: string) {
       if (transportChosenByUser || (yield* Ref.get(http2Ref))) return;
-      const now = yield* Clock.currentTimeMillis;
+      const now = yield* readClocks;
       if ((yield* Ref.get(activeRef)) !== connector) return;
       const registered = yield* Deferred.isDone(connector.registered);
       const stalls = yield* Ref.updateAndGet(quicStallsRef, (previous) => [
-        ...previous.filter((at) => now - at < QUIC_STALL_WINDOW_MS),
+        ...previous.filter((at) => elapsedMillis(at, now) < QUIC_STALL_WINDOW_MS),
         now,
       ]);
       const index = RELAY_CLIENT_CONN_INDEX.exec(line)?.[1];
       const added = index === undefined ? [] : [index];
-      const recent = quicOutages.filter((outage) => now - outage.start < QUIC_STALL_WINDOW_MS);
+      const recent = quicOutages.filter(
+        (outage) => elapsedMillis(outage.start, now) < QUIC_STALL_WINDOW_MS,
+      );
       const newest = recent.at(-1);
       const joinsNewest =
         newest !== undefined &&
-        (now - newest.start < QUIC_OUTAGE_SPAN_MS || (registered && quicOutageOpen));
+        (elapsedMillis(newest.start, now) < QUIC_OUTAGE_SPAN_MS || (registered && quicOutageOpen));
       quicOutages = joinsNewest
         ? [...recent.slice(0, -1), { ...newest, indexes: new Set([...newest.indexes, ...added]) }]
         : [...recent, { start: now, indexes: new Set(added) }];
@@ -940,10 +1031,10 @@ export const make = Effect.gen(function* () {
               ),
               Effect.andThen(Ref.set(quicStartupFailuresRef, 0)),
               Effect.andThen(Ref.set(connector.protocol, protocol)),
-              Effect.andThen(Effect.all([Ref.get(activeRef), Clock.currentTimeMillis])),
+              Effect.andThen(Effect.all([Ref.get(activeRef), readClocks])),
               Effect.tap(([active, now]) =>
                 active === connector
-                  ? Ref.update(connectedOrConfiguredAtRef, (at) => Math.max(at, now))
+                  ? Ref.update(connectedOrConfiguredAtRef, (at) => Math.max(at, now.monotonic))
                   : Effect.void,
               ),
               // Covers our forced HTTP/2 and cloudflared's own fallback under `auto`. A connector
@@ -980,6 +1071,11 @@ export const make = Effect.gen(function* () {
           }
           case "unregistered":
             return Effect.logInfo("Relay client tunnel connection unregistered", attributes);
+          case "background":
+            return Effect.logInfo(
+              "Relay client background lookup failed; this does not affect the tunnel",
+              attributes,
+            );
           case "warning":
             if (isQuicTimeoutOutput(line)) {
               return noteQuicStall(line).pipe(
@@ -1173,7 +1269,7 @@ export const make = Effect.gen(function* () {
                   scope: connectorScope,
                   configKey: nextConfigKey,
                   config,
-                  startedAtMillis: yield* Clock.currentTimeMillis,
+                  startedAtMillis: (yield* readClocks).monotonic,
                   registered: yield* Deferred.make<void>(),
                   metricsAddress: yield* Deferred.make<string>(),
                   protocol: yield* Ref.make<string | null>(null),
@@ -1241,7 +1337,7 @@ export const make = Effect.gen(function* () {
             runtimeConfigKey(desired) === runtimeConfigKey(config);
           if (!unchanged) {
             yield* Ref.set(restartDelayRef, 0);
-            yield* Ref.set(connectedOrConfiguredAtRef, yield* Clock.currentTimeMillis);
+            yield* Ref.set(connectedOrConfiguredAtRef, (yield* readClocks).monotonic);
           }
           yield* Ref.set(desiredConfigRef, config);
           yield* SubscriptionRef.set(tunnelWanted, config !== null);

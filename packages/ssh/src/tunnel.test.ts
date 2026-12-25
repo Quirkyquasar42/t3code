@@ -209,7 +209,16 @@ describe("ssh tunnel scripts", () => {
     },
   );
 
-  it("retries when a readiness reply is cut off mid-body", async () => {
+  it.each([
+    { clock: "is steady", nodeArgs: [] },
+    {
+      clock: "steps forward while it waits",
+      nodeArgs: [
+        "--import",
+        "data:text/javascript,let now = 0; Date.now = () => (now += 28_800_000);",
+      ],
+    },
+  ])("retries a readiness reply cut off mid-body when the host clock $clock", async (scenario) => {
     const launch = SshTunnel.buildRemoteLaunchScript({ nodeScriptPath: "/fake/server.ts" });
     const waitReady = /node - "\$REMOTE_PORT"[^\n]*<<'NODE'\n([\s\S]*?)\nNODE\n/.exec(launch)?.[1];
     assert.isDefined(waitReady);
@@ -229,7 +238,7 @@ describe("ssh tunnel scripts", () => {
       const exitCode = await new Promise<number | null>((resolve, reject) => {
         const child = NodeChildProcess.spawn(
           process.execPath,
-          ["-", String(port), "5000", "500", "127.0.0.1"],
+          [...scenario.nodeArgs, "-", String(port), "5000", "500", "127.0.0.1"],
           { stdio: ["pipe", "ignore", "ignore"] },
         );
         child.once("error", reject);
@@ -478,11 +487,13 @@ describe("ssh tunnel scripts", () => {
       let connected = false;
       let reservations = 0;
       const forwardPorts: string[] = [];
+      const gatewayPorts: Array<string | undefined> = [];
       const spawner = ChildProcessSpawner.make((command) =>
         commandArgs(command).includes("-N")
           ? Effect.sync(() => {
               const args = commandArgs(command);
               forwardPorts.push(args[args.indexOf("-L") + 1]!);
+              gatewayPorts.push(args.find((arg) => arg.startsWith("GatewayPorts=")));
               return ++forwards;
             }).pipe(
               Effect.flatMap((count) =>
@@ -553,6 +564,8 @@ describe("ssh tunnel scripts", () => {
           Fiber.join(reconnect).pipe(Effect.map((environment) => environment.httpBaseUrl)),
           Deferred.await(forwardReplaced).pipe(Effect.as("replaced the forward")),
         );
+        // "GatewayPorts yes" in the user's config would open the forward to the network.
+        assert.isTrue(gatewayPorts.every((option) => option === "GatewayPorts=no"));
         const replaced = serverGone || resumed;
         assert.equal(outcome, replaced ? "replaced the forward" : result.success.httpBaseUrl);
         if (serverGone) {
@@ -793,17 +806,179 @@ describe("ssh tunnel scripts", () => {
   );
 
   it.effect.each([
+    { name: "ssh exits", sshExits: true, expectedLogReads: 0 },
+    { name: "the server never answers", sshExits: false, expectedLogReads: 1 },
+  ])(
+    "reports a failed tunnel without waiting for the remote log when $name",
+    ({ sshExits, expectedLogReads }) =>
+      Effect.gen(function* () {
+        const stderr = "client_loop: send disconnect: Connection reset\r\n";
+        const tunnelSpawned = yield* Deferred.make<void>();
+        const logReadStarted = yield* Deferred.make<void>();
+        let logReads = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          const args = commandArgs(command);
+          if (args.includes("-G")) return Effect.succeed(makeSuccessfulProcess(""));
+          if (args.includes("-N")) {
+            return Deferred.succeed(tunnelSpawned, undefined).pipe(
+              Effect.as(
+                sshExits
+                  ? {
+                      ...makeSuccessfulProcess(""),
+                      exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(255)),
+                      stderr: Stream.make(new TextEncoder().encode(stderr)),
+                    }
+                  : makeRunningProcess(() => undefined),
+              ),
+            );
+          }
+          if (launchStateKey(command)) {
+            return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
+          }
+          logReads += 1;
+          // On a path that went dead, the log read hangs until its own timeout.
+          return Deferred.succeed(logReadStarted, undefined).pipe(
+            Effect.as(sshExits ? makeSuccessfulProcess("") : makeRunningProcess(() => undefined)),
+          );
+        });
+        const layer = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Layer.succeed(HttpClient.HttpClient, hangingHttpClient),
+          Layer.succeed(NetService.NetService, testNetService),
+          SshAuth.SshPasswordPrompt.disabledLayer,
+          SshTunnel.SshEnvironmentManager.layer({ resolveCliRunner: Effect.succeed(ARCHIVE) }),
+        );
+        yield* Effect.gen(function* () {
+          const manager = yield* SshTunnel.SshEnvironmentManager;
+          const ensure = yield* Effect.forkChild(
+            Effect.result(
+              manager.ensureEnvironment({
+                alias: "devbox",
+                hostname: "devbox",
+                username: null,
+                port: null,
+              }),
+            ),
+          );
+          yield* Deferred.await(tunnelSpawned);
+          if (!sshExits) {
+            yield* TestClock.adjust(Duration.seconds(20));
+            yield* Deferred.await(logReadStarted);
+          }
+          // The clock stands still here, so a hanging log read would hold this back forever.
+          const result = yield* Fiber.join(ensure);
+          assert.isTrue(Result.isFailure(result));
+          if (Result.isFailure(result)) {
+            assert.include(
+              result.failure.message,
+              sshExits ? stderr.trim() : "waiting 20000ms for backend readiness",
+            );
+          }
+          assert.equal(logReads, expectedLogReads);
+        }).pipe(Effect.provide(layer), Effect.scoped);
+      }),
+  );
+
+  it.effect.each(["remote launch", "local forward"] as const)(
+    "closing all tunnels leaves no ssh behind when one is still in its %s",
+    (step) =>
+      Effect.gen(function* () {
+        const stepStarted = yield* Deferred.make<void>();
+        const finishLaunch = yield* Deferred.make<void>();
+        let forwards = 0;
+        let openForwards = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          const args = commandArgs(command);
+          if (args.includes("-N")) {
+            // Like the real spawner, closing the scope kills the process.
+            return Effect.acquireRelease(
+              Effect.sync(() => {
+                forwards += 1;
+                openForwards += 1;
+                return makeRunningProcess(() => undefined);
+              }),
+              (child) =>
+                Effect.sync(() => {
+                  openForwards -= 1;
+                }).pipe(Effect.andThen(child.kill()), Effect.ignore),
+            );
+          }
+          const launch = makeSuccessfulProcess('{"remotePort":3773}\n');
+          return Effect.succeed(
+            launchStateKey(command) && step === "remote launch"
+              ? {
+                  ...launch,
+                  exitCode: Deferred.succeed(stepStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(finishLaunch)),
+                    Effect.andThen(launch.exitCode),
+                  ),
+                }
+              : launch,
+          );
+        });
+        const layer = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make(() =>
+              Deferred.succeed(stepStarted, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+          ),
+          Layer.succeed(NetService.NetService, testNetService),
+          SshAuth.SshPasswordPrompt.disabledLayer,
+          SshTunnel.SshEnvironmentManager.layer({ resolveCliRunner: Effect.succeed(ARCHIVE) }),
+        );
+        yield* Effect.gen(function* () {
+          const manager = yield* SshTunnel.SshEnvironmentManager;
+          const ensure = yield* Effect.forkChild(
+            Effect.result(
+              manager.ensureEnvironment({
+                alias: "devbox",
+                hostname: "devbox",
+                username: null,
+                port: null,
+              }),
+            ),
+          );
+          yield* Deferred.await(stepStarted);
+          yield* manager.closeAllTunnels;
+          assert.equal(openForwards, 0);
+          yield* Deferred.succeed(finishLaunch, undefined);
+          const result = yield* Fiber.join(ensure);
+          assert.isTrue(Result.isFailure(result));
+          if (Result.isFailure(result)) {
+            assert.include(result.failure.message, "closed while it was starting");
+          }
+          assert.equal(forwards, step === "remote launch" ? 0 : 1);
+        }).pipe(Effect.provide(layer), Effect.scoped);
+      }),
+  );
+
+  it.effect.each([
     {
       name: "does not ask for a password when the host key cannot be verified",
       stderr: "Host key verification failed.\r\n",
+      exitCode: 255,
+      expectedPromptAttempts: [],
+    },
+    {
+      name: "does not ask for a password when only the remote server's log names a failed login",
+      stderr:
+        "Remote T3 server did not become ready on 127.0.0.1:3773.\ngit@github.com: Permission denied (publickey).\nprovider: authentication failed\n",
+      exitCode: 1,
       expectedPromptAttempts: [],
     },
     {
       name: "asks for a password when the server rejects every key",
       stderr: "julius@devbox: Permission denied (publickey,password).\r\n",
+      exitCode: 255,
       expectedPromptAttempts: [1],
     },
-  ])("$name", ({ stderr, expectedPromptAttempts }) =>
+  ])("$name", ({ stderr, exitCode, expectedPromptAttempts }) =>
     Effect.gen(function* () {
       const promptAttempts: Array<number> = [];
       const spawner = ChildProcessSpawner.make((command) =>
@@ -812,7 +987,7 @@ describe("ssh tunnel scripts", () => {
             ? makeSuccessfulProcess("")
             : {
                 ...makeSuccessfulProcess(""),
-                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(255)),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
                 stderr: Stream.make(new TextEncoder().encode(stderr)),
               },
         ),
@@ -1756,6 +1931,21 @@ describe("SSH launch during desktop update", () => {
           assert.deepEqual(result.output, { remotePort: 4888, serverKind: "external" });
           assert.equal(result.now, 3_000);
         }
+      }),
+  );
+
+  it.effect(
+    "waits for a starting server when the archive predates the owner-elsewhere helper",
+    () =>
+      Effect.gen(function* () {
+        const result = runLauncher(yield* captureLauncherFor({ archiveVersion: "1.2.3" }), {
+          archive: true,
+          archiveLacksOwnerElsewhere: true,
+          serviceServing: true,
+          readyAt: 3_000,
+        });
+        assert.deepEqual(result.output, { remotePort: 4888, serverKind: "external" });
+        assert.equal(result.now, 3_000);
       }),
   );
 

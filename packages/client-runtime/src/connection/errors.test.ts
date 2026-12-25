@@ -1,5 +1,8 @@
 import { EnvironmentAuthInvalidError } from "@t3tools/contracts/environmentHttp";
-import { RelayEnvironmentConnectNotAuthorizedError } from "@t3tools/contracts/relay";
+import {
+  RelayAuthInvalidError,
+  RelayEnvironmentConnectNotAuthorizedError,
+} from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 
 import {
@@ -123,5 +126,74 @@ describe("mapRemoteEnvironmentError / mapRemoteDpopEnvironmentError", () => {
       reason: "authentication",
       failureCause: "dpop_proof_rejected",
     });
+  });
+
+  it("retries clock skew from the host and the relay, since nothing else notices a corrected clock", () => {
+    const hostSkew = new EnvironmentAuthInvalidError({
+      code: "auth_invalid",
+      reason: "invalid_credential",
+      dpopFailureReason: "time_window",
+      traceId: "trace-skew",
+    });
+    for (const via of ["relay", "direct"] as const) {
+      const mapped = mapRemoteDpopEnvironmentError(hostSkew, via);
+      expect(mapped).toMatchObject({
+        _tag: "ConnectionTransientError",
+        failureCause: "clock_skew",
+        detail: expect.stringContaining("automatic date and time"),
+        hop: "server",
+        via,
+        traceId: "trace-skew",
+      });
+      expect(isHostCredentialRefusal(mapped)).toBe(false);
+    }
+
+    const mapRelayRefusal = (dpopFailureReason: "time_window" | "key_mismatch") => {
+      const relayError = new RelayAuthInvalidError({
+        code: "auth_invalid",
+        reason: "invalid_dpop",
+        dpopFailureReason,
+        traceId: "trace-relay-dpop",
+      });
+      return mapManagedRelayError(
+        new ManagedRelayRequestFailedError({
+          action: "connect relay environment",
+          cause: relayError,
+          relayError,
+        }),
+      );
+    };
+    expect(mapRelayRefusal("time_window")).toMatchObject({
+      _tag: "ConnectionTransientError",
+      failureCause: "clock_skew",
+      hop: "relay",
+    });
+    expect(mapRelayRefusal("key_mismatch")).toMatchObject({
+      _tag: "ConnectionBlockedError",
+      reason: "authentication",
+      failureCause: "dpop_proof_rejected",
+      hop: "relay",
+    });
+  });
+
+  it("keeps a revoked or expired session blocked when the proof also missed the time window", () => {
+    for (const credentialFailureReason of ["session_revoked", "session_expired"] as const) {
+      expect(
+        mapRemoteDpopEnvironmentError(
+          new EnvironmentAuthInvalidError({
+            code: "auth_invalid",
+            reason: "invalid_credential",
+            credentialFailureReason,
+            dpopFailureReason: "time_window",
+            traceId: "trace-both",
+          }),
+          "direct",
+        ),
+      ).toMatchObject({
+        _tag: "ConnectionBlockedError",
+        reason: "authentication",
+        failureCause: credentialFailureReason,
+      });
+    }
   });
 });

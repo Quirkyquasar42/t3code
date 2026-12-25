@@ -1181,6 +1181,8 @@ export type ServerDirectEndpointKind = typeof ServerDirectEndpointKind.Type;
 export const ServerDirectEndpoint = Schema.Struct({
   kind: ServerDirectEndpointKind,
   httpBaseUrl: TrimmedNonEmptyString,
+  /** The address sits on a VPN tunnel adapter of this machine, so it is not a LAN address. */
+  vpn: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ServerDirectEndpoint = typeof ServerDirectEndpoint.Type;
 

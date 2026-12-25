@@ -133,6 +133,28 @@ it("pairs over 198.18.0.0/15 TUN addresses only when no other external IPv4 exis
   ).toBe("http://198.18.0.1:3773");
 });
 
+it("pairs over a VPN or mesh adapter only when no LAN address exists", () => {
+  const options = { privateNetworkOnly: true, platform: "win32" as const };
+  const lan = { ...ipv4("192.168.1.10"), mac: "aa:bb:cc:dd:ee:ff" };
+  const connectionString = (interfaces: Record<string, Array<NodeOS.NetworkInterfaceInfo>>) =>
+    resolveHeadlessConnectionString("0.0.0.0", 3773, { ...options, interfaces });
+
+  expect(connectionString({ CloudflareWARP: [ipv4("10.88.99.2")], "Wi-Fi": [lan] })).toBe(
+    "http://192.168.1.10:3773",
+  );
+  // Windows may report a link-layer address for the Cloudflare adapter.
+  expect(
+    connectionString({
+      CloudflareWARP: [{ ...ipv4("10.88.99.2"), mac: "aa:bb:cc:dd:ee:01" }],
+      "Wi-Fi": [lan],
+    }),
+  ).toBe("http://192.168.1.10:3773");
+  expect(connectionString({ wg0: [ipv4("10.8.0.2")], "Wi-Fi": [lan] })).toBe(
+    "http://192.168.1.10:3773",
+  );
+  expect(connectionString({ CloudflareWARP: [ipv4("10.88.99.2")] })).toBe("http://10.88.99.2:3773");
+});
+
 it("names the bound loopback address instead of localhost", () => {
   const options = { interfaces: {}, platform: "linux" as const };
   expect(resolveHeadlessConnectionString(undefined, 3773, options)).toBe("http://127.0.0.1:3773");

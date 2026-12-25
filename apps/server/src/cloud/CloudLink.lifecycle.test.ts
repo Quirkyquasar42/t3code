@@ -520,6 +520,49 @@ describe("releaseManagedTunnelOnShutdown", () => {
     }).pipe(run);
   });
 
+  it.effect.each([
+    { name: "registration", tunnel: tunnelSecret },
+    { name: "recovery", tunnel: [CLOUD_ENDPOINT_RUNTIME_CONFIG, "old-config"] as const },
+  ])(
+    "does not call a link revoked when a skewed clock got its $name refused",
+    ({ name, tunnel }) => {
+      const relayDate = "Thu, 24 Dec 2026 12:00:00 GMT";
+      const { values, requests, run } = makeReleaseHarness([tunnel, ...linkSecrets], {
+        respond: () =>
+          Response.json(
+            {
+              _tag: "RelayAuthInvalidError",
+              code: "auth_invalid",
+              reason: "not_authorized",
+              traceId: "trace-skewed",
+            },
+            { status: 401, headers: { date: relayDate } },
+          ),
+      });
+
+      // Set before the layer is built, so its background loops do not replay the years since 1970.
+      return TestClock.setTime(Date.parse(relayDate) - 10 * 60_000).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const link = yield* CloudLink.CloudLink;
+            const error = yield* Effect.flip(
+              name === "registration"
+                ? Effect.asVoid(link.registerManagedTunnelRecovery("http://127.0.0.1:3773"))
+                : Effect.asVoid(link.recoverManagedTunnel("http://127.0.0.1:3773")),
+            );
+
+            expect(error).toMatchObject({ _tag: "RelayRequestError", rejection: "unavailable" });
+            expect(error.message).toContain("date and time");
+            expect(CloudLink.shouldRetryCloudLink(error)).toBe(true);
+            expect(requests).toHaveLength(1);
+            expect(values.has(CLOUD_LINK_REVOKED)).toBe(false);
+            expect((yield* link.linkState()).linkRevoked).toBe(false);
+          }).pipe(run),
+        ),
+      );
+    },
+  );
+
   it.effect("keeps a newer link's revoked flag when a stale recovery succeeds", () => {
     const cfg = '{"providerKind":"cloudflare_tunnel","connectorToken":"t","tunnelId":"old"}';
     const { values, applyConfigCalls, run } = makeReleaseHarness(

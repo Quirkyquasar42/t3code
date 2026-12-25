@@ -4,6 +4,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -155,6 +156,38 @@ describe("DesktopHomeOwner.reclaimHomeFromSshServer", () => {
 });
 
 describe("DesktopHomeOwner.awaitHomeAvailable", () => {
+  it.effect("gives up on a held home on time when the wall clock steps back", () =>
+    withTempHome((userdata) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const clock = yield* Clock.Clock;
+        let wallOffsetMs = 0;
+        const wallMillis = () => clock.currentTimeMillisUnsafe() + wallOffsetMs;
+        const lock = new NodeSqlite.DatabaseSync(`${userdata}/server-owner.sqlite`);
+        lock.exec("BEGIN EXCLUSIVE;");
+        const available = yield* DesktopHomeOwner.awaitHomeAvailable().pipe(
+          // Real reads would lag behind the test clock.
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: () => Effect.succeed(""),
+          }),
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillisUnsafe: wallMillis,
+            currentTimeMillis: Effect.sync(wallMillis),
+          }),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 second");
+        wallOffsetMs = -2 * 60 * 60_000;
+        yield* TestClock.adjust("1 minute");
+        assert.isDefined(available.pollUnsafe());
+        assert.isFalse(yield* Fiber.join(available));
+        lock.close();
+      }).pipe(Effect.scoped),
+    ),
+  );
+
   it.live("reclaims a server launched over SSH that records itself while startup waits", () =>
     withTempHome((userdata) =>
       Effect.gen(function* () {

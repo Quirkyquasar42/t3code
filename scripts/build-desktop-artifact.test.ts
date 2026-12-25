@@ -52,6 +52,7 @@ import {
   ReleasePackageManifestError,
   releasePackageFiles,
 } from "./update-release-package-versions.ts";
+import { DESKTOP_FLAVORS, type DesktopFlavor } from "./lib/desktop-flavor.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
@@ -356,6 +357,57 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           releaseType: "release",
         },
       ]);
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "pingdotgg/t3code" } }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("gives a side-by-side Windows flavor its own identity and no update feed", () =>
+    Effect.gen(function* () {
+      const build = (flavor?: DesktopFlavor) =>
+        createBuildConfig(
+          "win",
+          "nsis",
+          "0.1.17",
+          false,
+          true,
+          undefined,
+          undefined,
+          false,
+          "x64",
+          [],
+          flavor,
+        );
+      const official = yield* build();
+      const flavored = yield* build(DESKTOP_FLAVORS.t3sq);
+      const identity = (config: Record<string, unknown>) => ({
+        appId: config.appId,
+        productName: config.productName,
+        artifactName: config.artifactName,
+        executableName: (config.win as Record<string, unknown>).executableName,
+        publish: config.publish,
+      });
+
+      assert.deepStrictEqual(identity(official), {
+        appId: "com.t3tools.t3code",
+        productName: "T3 Code (Beta)",
+        artifactName: "T3-Code-${version}-${arch}.${ext}",
+        executableName: undefined,
+        publish: [
+          { provider: "github", owner: "pingdotgg", repo: "t3code", releaseType: "release" },
+        ],
+      });
+      assert.deepStrictEqual(identity(flavored), {
+        appId: "local.t3sq.desktop",
+        productName: "T3²",
+        artifactName: "T3sq-${version}-${arch}.${ext}",
+        executableName: "t3sq",
+        publish: null,
+      });
     }).pipe(
       Effect.provide(
         ConfigProvider.layer(

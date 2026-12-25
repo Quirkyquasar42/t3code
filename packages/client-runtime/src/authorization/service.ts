@@ -141,6 +141,9 @@ const CACHED_ENDPOINT_SOCKET_TIMEOUT_MS = 3_000;
 const DPOP_AUTHORIZATION_TIMEOUT_MS = 30_000;
 const CLOUD_SESSION_LOAD_GRACE_NANOS = 30_000_000_000n;
 const CHECKED_DESCRIPTOR_TTL_NANOS = 5_000_000_000n;
+const RENEWAL_CLOCK_CHECK_MS = 60_000;
+// Below this a difference between the clocks is drift or slewing, not a step.
+const CLOCK_STEP_MS = 1_000;
 // A loopback or LAN host answers well inside this, so a dead one frees its attempt sooner.
 const NEARBY_DESCRIPTOR_TIMEOUT_MS = 3_000;
 
@@ -161,6 +164,19 @@ function mapDpopSocketError(
     ? error
     : mapRemoteDpopEnvironmentError(error, connectionMethod);
 }
+
+const dpopRefusalReason = (error: RemoteEnvironmentAuthError | ConnectionAttemptError) =>
+  error._tag === "EnvironmentAuthInvalidError" ? error.dpopFailureReason : undefined;
+
+/**
+ * A network stack can resend a request whose reply was lost. The copy is refused as a replay,
+ * which says nothing about the credential. The retried effect must sign its own proof.
+ */
+const REPLAYED_PROOF_RETRY = {
+  times: 1,
+  while: (error: RemoteEnvironmentAuthError | ConnectionAttemptError) =>
+    dpopRefusalReason(error) === "replay",
+};
 
 function approvalPendingError(
   hostLabel: string,
@@ -338,7 +354,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         clientMetadata: presentation.metadata,
         connectionMethod: directEndpoint === undefined ? "relay" : "direct",
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      });
+      }).pipe(Effect.retry(REPLAYED_PROOF_RETRY));
     },
     Effect.provideService(HttpClient.HttpClient, httpClient),
   );
@@ -409,7 +425,17 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         environmentId,
         ...(Option.isSome(deviceId) ? { deviceId: deviceId.value } : {}),
       })
-      .pipe(Effect.mapError(mapManagedRelayError));
+      .pipe(
+        // Signs a new proof, as REPLAYED_PROOF_RETRY does for the host.
+        Effect.retry({
+          times: 1,
+          while: (error) =>
+            error._tag === "ManagedRelayRequestFailedError" &&
+            error.relayError?._tag === "RelayAuthInvalidError" &&
+            error.relayError.dpopFailureReason === "replay",
+        }),
+        Effect.mapError(mapManagedRelayError),
+      );
     if (connected.environmentId !== environmentId) {
       return yield* environmentMismatchError({
         expected: environmentId,
@@ -643,7 +669,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         ) {
           return current;
         }
-        const proof = yield* signer
+        const access = yield* signer
           .createProof({
             method: "POST",
             url: environmentEndpointUrl(connection.httpBaseUrl, "/oauth/token"),
@@ -652,17 +678,20 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
             Effect.mapError(
               proofError(msg("Could not create the environment authorization proof.")),
             ),
+            Effect.flatMap((dpopProof) =>
+              exchangeRemoteDpopAccessToken({
+                httpBaseUrl: connection.httpBaseUrl,
+                credential: current.accessToken,
+                credentialType: AuthAccessTokenType,
+                dpopProof,
+              }),
+            ),
+            // The host leaves the old token renewable, so a handled first copy does not spend it.
+            Effect.retry(REPLAYED_PROOF_RETRY),
+            Effect.mapError((error) => mapDpopSocketError(error, "direct")),
+            Effect.provideService(HttpClient.HttpClient, httpClient),
+            Effect.withSpan("environment.authorization.directRenewal"),
           );
-        const access = yield* exchangeRemoteDpopAccessToken({
-          httpBaseUrl: connection.httpBaseUrl,
-          credential: current.accessToken,
-          credentialType: AuthAccessTokenType,
-          dpopProof: proof,
-        }).pipe(
-          Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
-          Effect.provideService(HttpClient.HttpClient, httpClient),
-          Effect.withSpan("environment.authorization.directRenewal"),
-        );
         const renewed = new DpopConnectionCredential({
           accessToken: access.access_token,
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
@@ -709,7 +738,11 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
               ),
           clientMetadata: presentation.metadata,
           connectionMethod: "direct",
-        }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.result);
+        }).pipe(
+          Effect.retry(REPLAYED_PROOF_RETRY),
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.result,
+        );
       let credential = yield* directDpopToken(connection);
       let socket = yield* openSocket(credential);
       // A token the host refuses before its expiry, such as after a clock jump, renews once.
@@ -821,7 +854,11 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         yield* assertSession(selected.identity);
         return cachedSocket.success;
       }
-      if (cachedSocket.failure._tag === "ConnectionBlockedError" && !staleRelayDescriptor) {
+      // Clock skew would refuse a new token's proof as well, so the token stays for the retry.
+      if (
+        (cachedSocket.failure._tag === "ConnectionBlockedError" && !staleRelayDescriptor) ||
+        dpopRefusalReason(cachedSocket.failure) === "time_window"
+      ) {
         return yield* mapDpopSocketError(cachedSocket.failure, connectionMethod);
       }
       // An unreachable direct address says nothing about the token, so keep
@@ -837,7 +874,10 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     }
     const socket = yield* openSocket(selected);
     if (Result.isFailure(socket)) {
-      if (endpoint === undefined || socket.failure._tag === "ConnectionBlockedError") {
+      if (
+        dpopRefusalReason(socket.failure) !== "time_window" &&
+        (endpoint === undefined || socket.failure._tag === "ConnectionBlockedError")
+      ) {
         yield* tokenLock.withPermits(1)(
           removeRejectedToken(input.expectedEnvironmentId, selected.token.accessToken),
         );
@@ -882,28 +922,73 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     // Untraced: a span here would stay open for the socket's lifetime. Each renewal has its own.
     renewDpopBeforeExpiry: Effect.fnUntraced(function* (input) {
       const direct = input.directConnection;
+      // When the stored token says it expires, and the same moment on the wall clock as it is now.
+      // They differ once the clock steps back, which makes the token look valid for too long.
+      let storedExpiryMs = input.expiresAtEpochMs;
       let expiresAtEpochMs = input.expiresAtEpochMs;
+      const monotonicMs = Clock.monotonicTimeNanos.pipe(
+        Effect.map((nanos) => Number(nanos / 1_000_000n)),
+      );
       let now = yield* Clock.currentTimeMillis;
-      // Past expiry the server has closed a T3 Connect socket. A direct socket stays open for
-      // its session's whole renewal window, so it keeps retrying until a blocked credential.
-      while (direct !== undefined || now < expiresAtEpochMs) {
+      let clockOffsetMs = now - (yield* monotonicMs);
+      const readStored: Effect.Effect<
+        Option.Option<{ readonly expiresAtEpochMs: number; readonly accessToken: string }>,
+        ConnectionAttemptError
+      > = direct === undefined
+        ? tokenStore.get(input.expectedEnvironmentId)
+        : credentials
+            .get(direct.connectionId)
+            .pipe(
+              Effect.map(
+                Option.filter((credential) => credential._tag === "DpopConnectionCredential"),
+              ),
+            );
+      // Runs while the socket lives. The server closes a T3 Connect socket at expiry, and a direct
+      // one at the end of its renewal window. A blocked credential also ends it.
+      for (;;) {
         // getDpopToken reuses a cached token until it is within the skew of expiry.
         // The floor spaces out retries and keeps a wall-clock jump from spinning.
         const floor = now < expiresAtEpochMs ? 5_000 : DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS;
-        yield* Effect.sleep(
-          Math.max(floor, expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS - now),
-        );
-        const renewed = yield* (
-          direct === undefined
-            ? getDpopToken(input).pipe(Effect.map(({ token }) => token.expiresAtEpochMs))
-            : directDpopToken(direct).pipe(Effect.map((credential) => credential.expiresAtEpochMs))
-        ).pipe(
+        let waitMs = Math.max(floor, expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS - now);
+        // One long sleep would miss a clock step, and a suspend can pause the timer.
+        while (waitMs > 0) {
+          yield* Effect.sleep(Math.min(waitMs, RENEWAL_CLOCK_CHECK_MS));
+          now = yield* Clock.currentTimeMillis;
+          const stepMs = now - (yield* monotonicMs) - clockOffsetMs;
+          if (Math.abs(stepMs) >= CLOCK_STEP_MS) {
+            clockOffsetMs += stepMs;
+            // Forward can also be a suspend, during which the token did age.
+            if (stepMs < 0) expiresAtEpochMs += stepMs;
+          }
+          waitMs = expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS - now;
+        }
+        const renewedExpiryMs = yield* Effect.gen(function* () {
+          const stale =
+            expiresAtEpochMs === storedExpiryMs
+              ? Option.none()
+              : Option.filter(
+                  yield* readStored,
+                  (stored) => stored.expiresAtEpochMs === storedExpiryMs,
+                );
+          const rejectedAccessToken = Option.getOrUndefined(stale)?.accessToken;
+          const renewed =
+            direct === undefined
+              ? (yield* getDpopToken({
+                  ...input,
+                  ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
+                })).token
+              : yield* directDpopToken(direct, rejectedAccessToken);
+          return renewed.expiresAtEpochMs;
+        }).pipe(
           Effect.withSpan("environment.authorization.renewSocket"),
           withRelayClientTracing,
-          // A relay blip retries until expiry; a blocked credential ends the loop.
-          Effect.catchTags({ ConnectionTransientError: () => Effect.succeed(expiresAtEpochMs) }),
+          // A relay blip or clock skew retries; a blocked credential ends the loop.
+          Effect.catchTags({ ConnectionTransientError: () => Effect.undefined }),
         );
-        expiresAtEpochMs = Math.max(expiresAtEpochMs, renewed);
+        if (renewedExpiryMs !== undefined && renewedExpiryMs > expiresAtEpochMs) {
+          storedExpiryMs = renewedExpiryMs;
+          expiresAtEpochMs = renewedExpiryMs;
+        }
         now = yield* Clock.currentTimeMillis;
       }
     }),

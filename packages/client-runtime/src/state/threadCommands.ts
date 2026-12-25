@@ -9,13 +9,18 @@ import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrat
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { msg } from "gt-i18n";
 
 import { translatableMessage } from "../errors/translatable.ts";
-import { EnvironmentRpcUnavailableError, isLostTransportCause } from "../rpc/client.ts";
+import {
+  EnvironmentRpcUnavailableError,
+  isAuthorizationFailure,
+  isLostTransportCause,
+} from "../rpc/client.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import { type EnvironmentShellState, shellCommandHistoryInvalidated } from "./environmentShells.ts";
 
@@ -25,11 +30,14 @@ import {
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
   environmentConnectionAtom,
+  isAtomCommandUnanswered,
   provideAtomRuntime,
 } from "./runtime.ts";
+import { threadOutboxRetryDelayMs } from "./threadOutbox.ts";
 import { waitForTitleRegenerationOutcome } from "./threadTitleRegeneration.ts";
 import {
   type InterruptThreadTurnInput,
+  type StartThreadTurnInput,
   type UpdateThreadMetadataInput,
   archiveThread,
   closeGuestShare,
@@ -39,6 +47,7 @@ import {
   deleteThread,
   editQueuedRun,
   interruptThreadTurn,
+  isUnsentCause,
   forkSideChat,
   forkThreadFromRun,
   markThreadUnread,
@@ -83,6 +92,8 @@ import * as EnvironmentThreads from "./environmentThreads.ts";
 import * as ThreadCommandQueue from "./threadCommandQueue.ts";
 import * as ThreadShellUpdates from "./threadShellUpdates.ts";
 import { bumpMcpGatewayRevision } from "./mcpGatewayRevision.ts";
+
+const MAX_UNANSWERED_SENDS = 5;
 
 export type LoadEarlierThreadHistoryInput = {
   readonly threadId: ThreadId;
@@ -152,6 +163,34 @@ export function createThreadEnvironmentAtoms<R, E>(
       threadOf,
     );
   }
+  /**
+   * A sender told that its message failed sends it again under a new command id, which starts a
+   * second run if the first copy arrived. So the message waits here, outside its thread's queue.
+   */
+  const untilAnswered = <A, CE>(
+    command: AtomCommand<Target<StartThreadTurnInput>, A, CE>,
+  ): AtomCommand<Target<StartThreadTurnInput>, A, CE | E> => ({
+    label: command.label,
+    run: (registry, { environmentId, input }) =>
+      input.waitForSession !== true
+        ? command.run(registry, { environmentId, input })
+        : Effect.gen(function* () {
+            const random = yield* SecureRandom.SecureRandom;
+            const commandId = input.commandId ?? CommandId.make(yield* random.uuidV4());
+            const target = { environmentId, input: { ...input, commandId } };
+            let lost: Exit.Exit<A, CE> | undefined;
+            for (let losses = 0; ;) {
+              const exit = yield* Effect.exit(command.run(registry, target));
+              if (Exit.isSuccess(exit)) return exit.value;
+              if (isAtomCommandUnanswered(AsyncResult.fromExit(exit))) lost = exit;
+              else if (lost === undefined || !isUnsentCause(exit.cause)) return yield* exit;
+              // Waiting offline is free. A message that itself kills the socket has to end.
+              if (lost === exit || isAuthorizationFailure(exit.cause)) losses += 1;
+              if (losses >= MAX_UNANSWERED_SENDS) return yield* lost;
+              yield* Effect.sleep(threadOutboxRetryDelayMs(losses));
+            }
+          }).pipe(provideAtomRuntime(registry, runtime)),
+  });
   const loadEarlierHistory = Effect.fn("ThreadCommands.loadEarlierHistory")(function* (
     input: LoadEarlierThreadHistoryInput,
   ) {
@@ -297,7 +336,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     setInteractionMode: threadCommand("set-interaction-mode", setThreadInteractionMode),
     setToolOverrides: threadCommand("set-tool-overrides", setThreadToolOverrides),
     confirmSideChatTurn: threadCommand("confirm-side-chat-turn", confirmSideChatTurn),
-    startTurn: threadCommand("start-turn", startThreadTurn),
+    startTurn: untilAnswered(threadCommand("start-turn", startThreadTurn)),
     interruptTurn: threadCommand("interrupt-turn", interruptTurn),
     respondToApproval: threadCommand("respond-to-approval", respondToThreadApproval),
     respondToUserInput: threadCommand("respond-to-user-input", respondToThreadUserInput),

@@ -162,6 +162,23 @@ describe("connectedPairingEndpoints", () => {
     ]);
   });
 
+  it("labels an address the host found on a tunnel adapter as VPN, not LAN", () => {
+    const saved = bearer("http://192.168.1.5:3773/");
+    const endpoints = connectedPairingEndpoints({
+      entry: { ...saved, enabled: true },
+      directEndpoints: [
+        { kind: "lan", httpBaseUrl: "http://192.168.1.5:3773/" },
+        { kind: "lan", vpn: true, httpBaseUrl: "http://10.88.99.2:3773/" },
+      ],
+      prepared: { target: saved.target, httpBaseUrl: "http://192.168.1.5:3773/" },
+      connectHttpBaseUrl: undefined,
+    });
+    expect(endpoints.map(({ label, reachability }) => [label, reachability])).toEqual([
+      ["LAN", "lan"],
+      ["VPN", "private-network"],
+    ]);
+  });
+
   it("offers nothing when the environment is only known by a loopback address", () => {
     const saved = bearer("http://127.0.0.1:3773/");
     expect(
