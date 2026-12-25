@@ -16,6 +16,12 @@ execution model.
   to loopback when a shareable endpoint is unavailable (loopback names the client's own machine).
   Verify a direct or learned route answers as the expected environment before sending credentials,
   and never let a token paired over HTTPS downgrade to plain HTTP.
+- **A private address on a tunnel adapter is a VPN route, not a LAN one.** VPN and mesh clients let
+  admins number devices from any private range, so an address alone can't tell a client whether it
+  is slow, or whether a token may go to it in clear. Only the machine that owns the address sees the
+  adapter, so [the host reports it](../../apps/server/src/environment/DirectEndpoints.ts) as `vpn`.
+  That is its own optional key: an unknown endpoint `kind` drops the endpoint on older clients, and
+  an unknown `network` value in a saved profile makes them discard the whole connection catalog.
 - Pull request routing trust covers the saved route set: adding or changing a route revokes trust;
   reordering does not.
 
