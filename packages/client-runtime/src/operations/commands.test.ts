@@ -44,7 +44,7 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { isLostTransportCause } from "../rpc/client.ts";
+import { EnvironmentRpcUnavailableError, isLostTransportCause } from "../rpc/client.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
@@ -537,6 +537,66 @@ describe("V2 environment commands", () => {
       expect(Cause.squash(exit.cause)).toMatchObject({ _tag: "RpcClientError" });
       // Callers keep the command id to resend it later rather than issuing a new command.
       expect(isLostTransportCause(exit.cause)).toBe(true);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("keeps a lost message's outcome unknown when its resend cannot leave", () =>
+    Effect.gen(function* () {
+      const supervisor = yield* makeSupervisor({ commands: [], projects: [] });
+      const healthySession = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const disconnected = new EnvironmentRpcUnavailableError({
+        environmentId: supervisor.target.environmentId,
+        message: "The environment is not connected.",
+      });
+      const withDispatch = (dispatch: () => Effect.Effect<never, unknown>) =>
+        Option.some({
+          ...healthySession,
+          client: {
+            ...healthySession.client,
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: dispatch,
+          } as unknown as WsRpcProtocolClient,
+        });
+      const send = startThreadTurn({
+        commandId: CommandId.make("command-resend-stuck"),
+        threadId: v2ThreadId,
+        message: {
+          messageId: MessageId.make("message-resend-stuck"),
+          role: "user",
+          text: "hello",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.flip,
+      );
+
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        withDispatch(() => Effect.fail(disconnected)),
+      );
+      expect(isAtomCommandOutcomeUnknown(AsyncResult.fail(yield* send))).toBe(false);
+
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        withDispatch(() =>
+          SubscriptionRef.set(
+            supervisor.session,
+            withDispatch(() => Effect.fail(disconnected)),
+          ).pipe(
+            Effect.andThen(
+              new RpcClientError.RpcClientError({
+                reason: new RpcClientError.RpcClientDefect({
+                  message: "socket closed",
+                  cause: new Error("socket closed"),
+                }),
+              }),
+            ),
+          ),
+        ),
+      );
+      expect(isAtomCommandOutcomeUnknown(AsyncResult.fail(yield* send))).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

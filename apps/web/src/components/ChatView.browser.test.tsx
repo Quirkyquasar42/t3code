@@ -1,3 +1,4 @@
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import {
   scopeProjectRef,
   scopeThreadRef,
@@ -13,6 +14,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2Command,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/orchestrationV2";
@@ -110,6 +112,12 @@ const insertText = (text: string) => cdp().send("Input.insertText", { text });
 
 /** Holds every call to `method` until `release`, then ends it with `end`, until disposed. */
 class LaunchRefused extends Schema.TaggedError<LaunchRefused>()("LaunchRefused", {}) {}
+
+const unanswered = new EnvironmentRpcUnavailableError({
+  environmentId: ENVIRONMENT_ID,
+  message: "The host did not confirm the message.",
+  outcomeUnknown: true,
+});
 
 function holdRpc<Input>(method: string, end: Effect.Effect<never, Error>) {
   let release = () => {};
@@ -213,6 +221,31 @@ it("a first New worktree send reaches launch while Git status is pending", async
   launch.release();
   await expect.element(projectCheck).not.toBeInTheDocument();
   await expect.element(editor).toHaveTextContent("Start without waiting for status");
+});
+
+it("a message the host never confirmed stays sent and goes out again under the same id", async () => {
+  const thread = threadWithHistory("unanswered", 1);
+  using _environment = installFakeEnvironment([thread]);
+  const commandIds: string[] = [];
+  using _dispatch = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    (command: OrchestrationV2Command) => {
+      if (command.type !== "message.dispatch") return Effect.succeed({ sequence: 1 });
+      commandIds.push(command.commandId);
+      return commandIds.length === 1 ? Effect.fail(unanswered) : Effect.succeed({ sequence: 1 });
+    },
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Sent once");
+  await userEvent.keyboard("{Enter}");
+
+  await vi.waitFor(() => expect(commandIds).toHaveLength(2), { timeout: 5_000 });
+  expect(commandIds[1]).toBe(commandIds[0]);
+  await expect.element(page.getByText("Sent once", { exact: true })).toBeVisible();
+  expect(editor.element().textContent).toBe("");
 });
 
 it.each(["image only", "text with an image"] as const)(

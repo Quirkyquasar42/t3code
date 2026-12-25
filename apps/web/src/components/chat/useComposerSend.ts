@@ -57,7 +57,7 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { type SetStateAction, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
-  isAtomCommandInterrupted,
+  isAtomCommandUnanswered,
   settlePromise,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -1846,6 +1846,7 @@ export function useComposerSend(input: ComposerSendInput) {
     // A message can wait while its server is removed, which cleared the drafts of its threads.
     const serverRemoved = readEnvironmentPresentation(environmentId) === undefined;
     if (failure !== null && !serverRemoved) {
+      const unanswered = isAtomCommandUnanswered(failure);
       if (isLocalDraftThread && draftId && draftThread) {
         const failureError = squashAtomCommandFailure(failure);
         restoreFailedDraftThread(
@@ -1924,12 +1925,13 @@ export function useComposerSend(input: ComposerSendInput) {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: isAtomCommandInterrupted(failure)
+            title: unanswered
               ? m(msg("Message may not have been sent"))
               : m(msg("Message not sent")),
-            description: hasText
-              ? m(msg("Your new draft was kept. Copy the failed message to send it again."))
-              : m(msg("Your new draft was kept.")),
+            description:
+              hasText && !unanswered
+                ? m(msg("Your new draft was kept. Copy the failed message to send it again."))
+                : m(msg("Your new draft was kept.")),
             // The toast holds the only trace of the failed message, so it stays until dismissed.
             timeout: 0,
             data: { hideCopyButton: true },
@@ -1985,33 +1987,32 @@ export function useComposerSend(input: ComposerSendInput) {
           composerTerminalContextsRef.current = composerTerminalContextsSnapshot;
         }
       }
-      if (!isAtomCommandInterrupted(failure)) {
-        const error = squashAtomCommandFailure(failure);
-        setThreadError(
-          threadIdForSend,
-          thrownErrorMessage(error, m) ?? m(msg("Failed to send message.")),
-        );
-        if (
-          draftId &&
-          (backgroundDraftOpened || currentRouteThreadKeyRef.current !== routeThreadKey)
-        ) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title:
-                submissionIntent === "background"
-                  ? m(msg("Background task failed"))
-                  : m(msg("Could not start thread")),
-              description: thrownErrorMessage(error, m) ?? m(msg("Failed to send message.")),
-              actionProps: {
-                children: m(msg("Open draft")),
-                onClick: () => {
-                  void navigate({ to: "/draft/$draftId", params: { draftId } });
-                },
+      const errorText = unanswered
+        ? m(msg("Message may not have been sent"))
+        : (thrownErrorMessage(squashAtomCommandFailure(failure), m) ??
+          m(msg("Failed to send message.")));
+      setThreadError(threadIdForSend, errorText);
+      if (
+        draftId &&
+        (backgroundDraftOpened || currentRouteThreadKeyRef.current !== routeThreadKey)
+      ) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: unanswered
+              ? errorText
+              : submissionIntent === "background"
+                ? m(msg("Background task failed"))
+                : m(msg("Could not start thread")),
+            ...(unanswered ? {} : { description: errorText }),
+            actionProps: {
+              children: m(msg("Open draft")),
+              onClick: () => {
+                void navigate({ to: "/draft/$draftId", params: { draftId } });
               },
-            }),
-          );
-        }
+            },
+          }),
+        );
       }
     }
     messageSent.resolve();

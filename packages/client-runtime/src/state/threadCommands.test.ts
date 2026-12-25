@@ -27,6 +27,9 @@ import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as RpcClientError from "effect/rpc/RpcClientError";
+import * as TestClock from "effect/testing/TestClock";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
@@ -49,6 +52,7 @@ import {
   getShellArrayReplacementIndex,
   type ShellStreamEvent,
 } from "./shellReducer.ts";
+import { isAtomCommandUnanswered } from "./runtime.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import * as ThreadCommandQueue from "./threadCommandQueue.ts";
 import * as EnvironmentShells from "./environmentShells.ts";
@@ -315,6 +319,79 @@ describe("history loading", () => {
       expect(second.command).toMatchObject({ type: "run.interrupt", threadId: controlThreadId });
       expect(results.map((value) => value._tag)).toEqual(["Success", "Success", "Success"]);
     }),
+  );
+});
+
+describe("a composer's message", () => {
+  const lost = new RpcClientError.RpcClientError({
+    reason: new RpcClientError.RpcClientDefect({
+      message: "socket closed",
+      cause: new Error("socket closed"),
+    }),
+  });
+  const send = (h: Effect.Success<ReturnType<typeof makeHarness>>) =>
+    h.commands.startTurn
+      .run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: {
+          threadId: THREAD_ID,
+          message: {
+            messageId: MessageId.make("message"),
+            role: "user",
+            text: "hello",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          waitForSession: true,
+        },
+      })
+      .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+  /** Loses the socket, then gives up on reconnecting as a manual disconnect does. */
+  const lose = Effect.fn(function* (h: Effect.Success<ReturnType<typeof makeHarness>>) {
+    const request = yield* Queue.take(h.requests);
+    yield* SubscriptionRef.set(h.connection, AVAILABLE_CONNECTION_STATE);
+    yield* Deferred.fail(request.reply, lost);
+    return request.command;
+  });
+
+  it.effect("stays pending under one command id until the server answers", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const sending = yield* send(h);
+      const first = yield* lose(h);
+      yield* TestClock.adjust("500 millis");
+      expect(sending.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      const second = yield* Queue.take(h.requests);
+      expect(second.command).toEqual(first);
+      yield* Deferred.succeed(second.reply, { sequence: 1 });
+      expect((yield* Fiber.join(sending))._tag).toBe("Success");
+    }),
+  );
+
+  it.effect(
+    "reports the server's refusal, and an unknown outcome only once the cap is reached",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const refused = yield* send(h);
+        yield* lose(h);
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.fail((yield* Queue.take(h.requests)).reply, new Error("refused"));
+        const refusal = AsyncResult.fromExit(yield* Fiber.join(refused));
+        expect(isAtomCommandUnanswered(refusal)).toBe(false);
+
+        const abandoned = yield* send(h);
+        const ids = new Set<string>();
+        for (let round = 0; round < 5; round += 1) {
+          ids.add((yield* lose(h)).commandId);
+          yield* TestClock.adjust("16 seconds");
+        }
+        const unknown = AsyncResult.fromExit(yield* Fiber.join(abandoned));
+        expect(isAtomCommandUnanswered(unknown)).toBe(true);
+        expect(ids.size).toBe(1);
+      }),
   );
 });
 
