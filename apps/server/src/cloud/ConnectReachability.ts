@@ -8,13 +8,13 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { readTailscaleExitNode, type TailscaleExitNode } from "@t3tools/tailscale";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -71,12 +71,15 @@ export type EndpointProbe =
     }
   | { readonly kind: "timeout" | "network_error" | "network_unreachable" };
 
+/** `dns_failed`: the lookup of the edge's name failed or did not finish, so no port was tried. */
+export type EdgeProbe = "reachable" | "unreachable" | "dns_failed";
+
 /** Everything one check learned. `null` means that step did not run. */
 export interface ReachabilityFacts {
   readonly managedTunnelConfigured: boolean;
   readonly connector: ManagedEndpointRuntime.ConnectorFacts | null;
   readonly endpoint: EndpointProbe | null;
-  readonly edgeReachable: boolean | null;
+  readonly edge: EdgeProbe | null;
   readonly exitNode: TailscaleExitNode | null;
   /** The edge has been reachable without a tunnel connection for STALLED_CONNECTOR_AFTER. */
   readonly connectorStalled: boolean;
@@ -137,12 +140,22 @@ export function classifyReachability(
   }
   // The edge test is TCP only. With QUIC connections up, a 502 from a working tunnel, or
   // DNS already failing, a failed TCP test would hide the real cause.
-  if (
-    facts.edgeReachable === false &&
+  const edge =
     status !== 502 &&
     !(connector.readyConnections && connector.readyConnections > 0) &&
     endpoint?.kind !== "dns_failed"
-  ) {
+      ? facts.edge
+      : null;
+  if (edge === "dns_failed") {
+    return fail(
+      "dns_failed",
+      "This machine cannot look up the addresses of Cloudflare's tunnel servers.",
+      "Check the DNS settings on this machine or its VPN.",
+      exitNodeHint(exitNode) ??
+        "A VPN client that handles DNS, such as Cloudflare One (WARP) or Tailscale, may not be answering.",
+    );
+  }
+  if (edge === "unreachable") {
     return fail(
       "edge_unreachable",
       `Cloudflare's tunnel port (${TUNNEL_EDGE_PORT}) times out from this machine.`,
@@ -234,16 +247,16 @@ export function classifyReachability(
 
 /** When the current run of checks that reached the edge but found no tunnel connection began. */
 function nextNotConnectedSince(
-  { managedTunnelConfigured, connector, endpoint, edgeReachable }: ReachabilityFacts,
-  connectedOrConfiguredAt: number,
+  { managedTunnelConfigured, connector, endpoint, edge }: ReachabilityFacts,
+  startedAfter: number,
   previous: number | null,
   now: number,
 ): number | null {
   // A stuck connector is restarted every few minutes; that does not end the run.
   if (connector === null) return managedTunnelConfigured ? previous : null;
   const answered = endpoint?.kind === "status" && endpoint.status !== 530;
-  if ((connector.readyConnections ?? 0) > 0 || edgeReachable !== true || answered) return null;
-  if (previous !== null && previous >= connectedOrConfiguredAt) return previous;
+  if ((connector.readyConnections ?? 0) > 0 || edge !== "reachable" || answered) return null;
+  if (previous !== null && previous >= startedAfter) return previous;
   // An unknown count can continue a run but not begin one.
   return connector.readyConnections === 0 ? now : null;
 }
@@ -292,23 +305,31 @@ const NOT_FOUND_CODES = new Set(["ENOTFOUND", "EAI_NONAME", "EBUSY"]);
 
 const DnsJsonAnswer = Schema.Struct({ Status: Schema.Number });
 
-const canOpenTcp = (host: string, port: number) =>
-  Effect.callback<boolean>((resume) => {
+const probeTcp = (host: string, port: number) =>
+  Effect.callback<EdgeProbe>((resume) => {
     const socket = NodeNet.connect({ host, port });
-    const finish = (connected: boolean) => {
+    let resolved = false;
+    const finish = (probe: EdgeProbe) => {
       socket.destroy();
-      resume(Effect.succeed(connected));
+      resume(Effect.succeed(probe));
     };
-    socket.setTimeout(Duration.toMillis(EDGE_CONNECT_TIMEOUT), () => finish(false));
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
+    socket.on("lookup", (error) => {
+      if (!error) resolved = true;
+    });
+    socket.setTimeout(Duration.toMillis(EDGE_CONNECT_TIMEOUT), () =>
+      finish(resolved ? "unreachable" : "dns_failed"),
+    );
+    socket.once("connect", () => finish("reachable"));
+    socket.once("error", (error) =>
+      finish(dnsLookupErrorCode(error) === null ? "unreachable" : "dns_failed"),
+    );
     return Effect.sync(() => socket.destroy());
   });
 
 export const TcpConnector = Context.Reference<
-  (host: string, port: number) => Effect.Effect<boolean>
+  (host: string, port: number) => Effect.Effect<EdgeProbe>
 >("t3/cloud/ConnectReachability/TcpConnector", {
-  defaultValue: () => canOpenTcp,
+  defaultValue: () => probeTcp,
 });
 
 const isRuntimeConnectTunnel = Schema.is(RuntimeConnectTunnel);
@@ -348,6 +369,19 @@ const make = Effect.gen(function* () {
     }>(),
   );
   const checkCounter = yield* Ref.make(0);
+  // Streaks that began before the host last slept do not count: cloudflared was not trying then.
+  let awakeSince = 0;
+  let lastPoll = yield* ManagedEndpointRuntime.readClocks;
+  const wakes = yield* Queue.sliding<void>(1);
+  // Checks call this too, because after a sleep their timers can fire before the poll does.
+  const pollHostPause = Effect.map(ManagedEndpointRuntime.readClocks, (now) => {
+    if (ManagedEndpointRuntime.hostPaused(lastPoll, now)) {
+      awakeSince = now.monotonic;
+      Queue.offerUnsafe(wakes, undefined);
+    }
+    lastPoll = now;
+    return now.monotonic;
+  });
   const publicationRef = yield* Ref.make<{ readonly pid: number; readonly until: number } | null>(
     null,
   );
@@ -413,7 +447,7 @@ const make = Effect.gen(function* () {
     pid: number,
     hostname: string,
   ) {
-    const now = yield* Clock.currentTimeMillis;
+    const now = (yield* ManagedEndpointRuntime.readClocks).monotonic;
     const until = yield* Ref.modify(publicationRef, (current) => {
       const next =
         current?.pid === pid ? current : { pid, until: now + Duration.toMillis(PUBLICATION_WAIT) };
@@ -489,7 +523,7 @@ const make = Effect.gen(function* () {
       managedTunnelConfigured,
       connector,
       endpoint,
-      edgeReachable: null,
+      edge: null,
       exitNode: null,
       connectorStalled: false,
     };
@@ -510,8 +544,14 @@ const make = Effect.gen(function* () {
       (endpoint?.kind === "dns_failed" && endpoint.existsPublicly !== false);
     const probeEdge = Effect.forEach(TUNNEL_EDGE_HOSTS, (host) => openTcp(host, TUNNEL_EDGE_PORT), {
       concurrency: "unbounded",
-    }).pipe(Effect.map((results) => results.some(Boolean)));
-    const [edgeReachable, exitNode] = yield* Effect.all(
+    }).pipe(
+      Effect.map(
+        (results): EdgeProbe =>
+          (["reachable", "unreachable"] as const).find((probe) => results.includes(probe)) ??
+          "dns_failed",
+      ),
+    );
+    const [edge, exitNode] = yield* Effect.all(
       [
         needsEdgeProbe ? probeEdge : Effect.succeed(null),
         endpointUsesExitNode ? readExitNode : Effect.succeed(null),
@@ -520,9 +560,12 @@ const make = Effect.gen(function* () {
     );
     return {
       ...facts,
-      edgeReachable,
+      edge,
       // An unreachable edge names the exit node in its fix.
-      exitNode: endpointUsesExitNode || edgeReachable !== false ? exitNode : yield* readExitNode,
+      exitNode:
+        endpointUsesExitNode || edge === null || edge === "reachable"
+          ? exitNode
+          : yield* readExitNode,
     };
   });
 
@@ -537,12 +580,15 @@ const make = Effect.gen(function* () {
     dead: ManagedEndpointRuntime.ConnectorFacts | null,
     order: number,
   ) {
-    const now = yield* Clock.currentTimeMillis;
+    const now = yield* pollHostPause;
     return yield* SynchronizedRef.modifyEffect(deadConnectorRef, (current) =>
       Effect.gen(function* () {
         const healthy = yield* Ref.get(lastHealthyOrder);
         const state = {
-          streak: current.streak && current.streak.order > healthy ? current.streak : null,
+          streak:
+            current.streak && current.streak.order > healthy && current.streak.since >= awakeSince
+              ? current.streak
+              : null,
           restartAfterMillis:
             current.restartOrder > healthy
               ? current.restartAfterMillis
@@ -588,23 +634,23 @@ const make = Effect.gen(function* () {
       connectorPid: facts.connector?.pid ?? null,
     };
     const hostname = facts.connector?.hostname ?? null;
-    const now = yield* DateTime.now;
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    const now = yield* pollHostPause;
     // The tunnel can connect and drop again while the probes above wait.
     const connectedOrConfiguredAt = facts.connector
       ? yield* facts.connector.connectedOrConfiguredAt
       : 0;
     const { previous, result } = yield* SubscriptionRef.modify(latestRef, (current) => {
-      const nowMillis = DateTime.toEpochMillis(now);
       const last = Option.getOrNull(current);
       const since = nextNotConnectedSince(
         facts,
-        connectedOrConfiguredAt,
+        Math.max(connectedOrConfiguredAt, awakeSince),
         last?.notConnectedSince ?? null,
-        nowMillis,
+        now,
       );
       const connectorStalled =
-        since !== null && nowMillis - since >= Duration.toMillis(STALLED_CONNECTOR_AFTER);
-      const result = classifyReachability({ ...facts, connectorStalled }, DateTime.formatIso(now));
+        since !== null && now - since >= Duration.toMillis(STALLED_CONNECTOR_AFTER);
+      const result = classifyReachability({ ...facts, connectorStalled }, checkedAt);
       const superseded = last !== null && last.order > order;
       return [
         { previous: superseded ? null : current, result },
@@ -675,7 +721,13 @@ const make = Effect.gen(function* () {
   });
   const check = runCheck(true);
 
+  yield* Effect.sleep(ManagedEndpointRuntime.HOST_PAUSE_POLL).pipe(
+    Effect.andThen(pollHostPause),
+    Effect.forever,
+    Effect.forkScoped,
+  );
   yield* runtime.readinessChanged.pipe(
+    Stream.merge(Stream.fromQueue(wakes)),
     Stream.debounce(READINESS_CHANGE_DEBOUNCE),
     Stream.runForEach(() => check),
     Effect.forkScoped,

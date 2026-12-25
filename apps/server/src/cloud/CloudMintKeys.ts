@@ -7,11 +7,13 @@ import {
   MAX_RELAY_MINT_KEYS,
   RelayMintKey,
   readRelayJwtKeyId,
+  RelayJwtError,
   relayMintKeyFromPem,
   supportedRelayMintKeyAlgorithms,
   verifyRelayJwt,
   verifyRelayKeyManifest,
 } from "@t3tools/shared/relayJwt";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Signature from "effect/crypto/Signature";
@@ -51,6 +53,14 @@ const PROACTIVE_REFRESH_MS = 24 * 60 * 60 * 1_000;
 const READINESS_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 const READINESS_FAILURE_MS = 10 * 60 * 1_000;
 const READINESS_MIN_MS = 60 * 1_000;
+const CLOCK_WARNING_INTERVAL_NANOS = 10n * 60n * 1_000_000_000n;
+// Checked only after the signature, so these come from the relay and not from a forged token.
+const CLOCK_REJECTION_CODES: ReadonlySet<string> = new Set([
+  "ClaimValidationFailed.exp.expired",
+  "ClaimValidationFailed.nbf.notYetValid",
+  "ClaimValidationFailed.iat.future",
+  "ClaimValidationFailed.iat.tooOld",
+]);
 // Below the relay's webhook (8 s) and mint (10 s) budgets, since a request may wait on discovery.
 const DISCOVERY_TIMEOUT = "3 seconds";
 // Room for years of post-quantum manifests (~8-12 KB each); the relay trims with `after`.
@@ -506,6 +516,22 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // The answer to the relay does not say why it was refused, so this log is the only trace of it.
+  const clockWarnedAt = yield* Ref.make<bigint | undefined>(undefined);
+  const warnClockRejection = Effect.fnUntraced(function* (error: RelayJwtError) {
+    const code = RelayJwtError.diagnosticCode(error);
+    if (!CLOCK_REJECTION_CODES.has(code)) return;
+    const now = yield* Clock.monotonicTimeNanos;
+    const due = yield* Ref.modify(clockWarnedAt, (last) =>
+      last !== undefined && now - last < CLOCK_WARNING_INTERVAL_NANOS ? [false, last] : [true, now],
+    );
+    if (!due) return;
+    yield* Effect.logWarning(
+      "Refused a T3 Connect request because it was signed for another time. This machine's clock may be wrong; check its date and time.",
+      { code, typ: error.typ },
+    );
+  });
+
   const verify: CloudMintKeys["Service"]["verify"] = Effect.fn("CloudMintKeys.verify")(
     function* (schema, input) {
       const kid = yield* readRelayJwtKeyId(input.token).pipe(Effect.option);
@@ -549,6 +575,7 @@ const make = Effect.gen(function* () {
       if (Option.isNone(found.key)) return kid.value === undefined ? rejected : unavailable;
       const claims = yield* verifyRelayJwt(schema, { ...input, publicKey: found.key.value }).pipe(
         Effect.provideService(Signature.Signature, signature),
+        Effect.tapError(warnClockRejection),
         Effect.option,
       );
       if (Option.isNone(claims)) return rejected;

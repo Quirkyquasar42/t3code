@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -71,6 +72,111 @@ describe("makeManagedTunnelRecovery", () => {
       expect(active.tunnelId).toBe(contactsRelay ? "second" : "third");
       yield* TestClock.adjust("8 minutes");
       expect(active.tunnelId).toBe("third");
+    }),
+  );
+
+  const config = {
+    providerKind: "cloudflare_tunnel" as const,
+    connectorToken: "token",
+    tunnelId: "tunnel",
+  };
+
+  it.effect("a tunnel rejection wakes a recovery's relay-retry sleep, once", () =>
+    Effect.gen(function* () {
+      const rejected = yield* Deferred.make<void>();
+      let relayReachable = false;
+      let relayCalls = 0;
+      const recover = yield* makeManagedTunnelRecovery({
+        recover: (_config, { onRelayRequest }) =>
+          Effect.gen(function* () {
+            yield* onRelayRequest;
+            relayCalls += 1;
+            return relayReachable ? true : yield* Effect.fail("relay unreachable");
+          }),
+        isRetryable: () => true,
+      });
+      const request = (tunnelRejected: boolean) => ({
+        config,
+        tunnelRejected,
+        nextRejection: Deferred.await(rejected),
+      });
+      const recovery = yield* recover(config, request(false)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      expect(relayCalls).toBe(1);
+
+      // The edge answers again, so the network is back: do not sit out the retry delay.
+      yield* Deferred.succeed(rejected, undefined);
+      yield* TestClock.adjust("1 second");
+      expect(relayCalls).toBe(2);
+
+      // The rejection stays signalled, and must not turn the remaining retries into a tight loop.
+      yield* TestClock.adjust("118 seconds");
+      expect(relayCalls).toBe(2);
+      relayReachable = true;
+      yield* TestClock.adjust("2 seconds");
+      expect(relayCalls).toBe(3);
+      expect(yield* Fiber.join(recovery)).toBe(true);
+
+      // One recovery, one cooldown: the wake counted as the rejection's own try.
+      yield* recover(config, request(true)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("238 seconds");
+      expect(relayCalls).toBe(3);
+      yield* TestClock.adjust("1 second");
+      expect(relayCalls).toBe(4);
+    }),
+  );
+
+  it.effect("a tunnel rejection leaves a relay call in flight alone", () =>
+    Effect.gen(function* () {
+      const rejected = yield* Deferred.make<void>();
+      const relayAnswer = yield* Deferred.make<boolean>();
+      let relayCalls = 0;
+      const recover = yield* makeManagedTunnelRecovery({
+        recover: (_config, { onRelayRequest }) =>
+          Effect.gen(function* () {
+            yield* onRelayRequest;
+            relayCalls += 1;
+            return yield* Deferred.await(relayAnswer);
+          }),
+        isRetryable: () => true,
+      });
+      const recovery = yield* recover(config, {
+        config,
+        tunnelRejected: false,
+        nextRejection: Deferred.await(rejected),
+      }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(rejected, undefined);
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(relayAnswer, true);
+
+      expect(yield* Fiber.join(recovery)).toBe(true);
+      expect(relayCalls).toBe(1);
+    }),
+  );
+
+  it.effect("a backward wall-clock step does not stretch the cooldown", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-24T10:00:00Z"));
+      let relayCalls = 0;
+      const recover = yield* makeManagedTunnelRecovery({
+        recover: (_config, { onRelayRequest }) =>
+          Effect.gen(function* () {
+            yield* onRelayRequest;
+            relayCalls += 1;
+            return true;
+          }),
+        isRetryable: () => false,
+      });
+      yield* recover(config);
+      yield* TestClock.setTime(Date.parse("2026-12-24T05:00:00Z"));
+      yield* recover(config, {
+        config,
+        tunnelRejected: true,
+        nextRejection: Effect.never,
+      }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("2 minutes");
+      expect(relayCalls).toBe(2);
     }),
   );
 });

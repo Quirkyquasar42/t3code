@@ -912,13 +912,17 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
     readonly payload: unknown;
     readonly schema: Schema.Decoder<A>;
     readonly timeout?: Duration.Input;
+    /** The payload's proof is stamped by this machine's clock; see `filterRelayResponse`. */
+    readonly localClockProof?: boolean;
   }) =>
     HttpClientRequest.post(input.url).pipe(
       (request) =>
         input.token === undefined ? request : HttpClientRequest.bearerToken(request, input.token),
       HttpClientRequest.bodyJson(input.payload),
       Effect.flatMap(httpClient.execute),
-      Effect.flatMap(filterRelayResponse),
+      Effect.flatMap((response) =>
+        filterRelayResponse(response, { localClockProof: input.localClockProof === true }),
+      ),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(input.schema)),
       Effect.timeout(input.timeout ?? "10 seconds"),
       Effect.mapError(relayRequestError),
@@ -1113,7 +1117,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       );
   });
 
-  /** Keep credentials: clock skew can cause 401s. A relink during the request returns false without marking; accepted registration clears the mark. */
+  /** Keep credentials: a 401 can still come from clock skew too small to tell apart. A relink during the request returns false without marking; accepted registration clears the mark. */
   const markLinkRevoked = (credential: string, cause: RelayRequestError) =>
     endpointRuntime.withLinkStateLock(
       Effect.gen(function* () {
@@ -1183,6 +1187,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         proof,
       },
       schema: RelayManagedEndpointRecoveryRegistrationResponse,
+      localClockProof: true,
     }).pipe(
       Effect.catchTags({
         RelayRequestError: (error) =>
@@ -1299,6 +1304,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       },
       schema: RelayManagedEndpointRecoveryResponse,
       timeout: MANAGED_ENDPOINT_PROVISION_REQUEST_TIMEOUT,
+      localClockProof: true,
     }).pipe(
       Effect.tapError((error) =>
         error.rejection === "unauthorized" ? markLinkRevoked(credential, error) : Effect.void,

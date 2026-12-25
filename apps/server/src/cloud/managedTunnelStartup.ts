@@ -4,6 +4,8 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Pull from "effect/Pull";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
@@ -183,7 +185,16 @@ export const makeManagedTunnelRecovery = Effect.fn("ManagedTunnelRecovery.make")
   readonly isRetryable: (error: E) => boolean;
 }) {
   const lock = yield* Semaphore.make(1);
-  let lastRecoveryAtMillis = Number.NEGATIVE_INFINITY;
+  // Wall and monotonic time both, taking the longer span: the wall clock can be set back, and
+  // the monotonic clock can stand still while the machine sleeps.
+  const readClocks = Effect.all({
+    wallMillis: Clock.currentTimeMillis,
+    monotonicMillis: Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos / 1_000_000n)),
+  });
+  let lastRecoveryAt = {
+    wallMillis: Number.NEGATIVE_INFINITY,
+    monotonicMillis: Number.NEGATIVE_INFINITY,
+  };
   let cooldown = MANAGED_TUNNEL_RECOVERY_COOLDOWN;
   // A rejection skips the backoff local failures built up. If the tunnel is still rejected
   // after that, replacing it did not help, so further rejections back off like the rest.
@@ -191,7 +202,11 @@ export const makeManagedTunnelRecovery = Effect.fn("ManagedTunnelRecovery.make")
   const waitForCooldown = Effect.fn("ManagedTunnelRecovery.waitForCooldown")(function* (
     request?: CloudManagedEndpointRecoveryRequest,
   ) {
-    const elapsed = (yield* Clock.currentTimeMillis) - lastRecoveryAtMillis;
+    const now = yield* readClocks;
+    const elapsed = Math.max(
+      now.wallMillis - lastRecoveryAt.wallMillis,
+      now.monotonicMillis - lastRecoveryAt.monotonicMillis,
+    );
     const nextCooldown =
       request?.tunnelRejected && !rejectionTried
         ? MANAGED_TUNNEL_RECOVERY_COOLDOWN
@@ -219,18 +234,46 @@ export const makeManagedTunnelRecovery = Effect.fn("ManagedTunnelRecovery.make")
   // Measured from the end: a recovery that retried through a long relay
   // outage must not look settled the moment it finishes.
   const recordRecovery = (nextCooldown: Duration.Duration, tunnelRejected: boolean) =>
-    Clock.currentTimeMillis.pipe(
-      Effect.flatMap((now) =>
-        Effect.sync(() => {
-          // The base cooldown starts a new streak; a longer one continues the current streak.
-          if (Duration.equals(nextCooldown, MANAGED_TUNNEL_RECOVERY_COOLDOWN)) {
-            rejectionTried = tunnelRejected;
-          }
-          cooldown = nextCooldown;
-          lastRecoveryAtMillis = now;
-        }),
-      ),
+    readClocks.pipe(
+      Effect.map((now) => {
+        // The base cooldown starts a new streak; a longer one continues the current streak.
+        if (Duration.equals(nextCooldown, MANAGED_TUNNEL_RECOVERY_COOLDOWN)) {
+          rejectionTried = tunnelRejected;
+        }
+        cooldown = nextCooldown;
+        lastRecoveryAt = now;
+      }),
     );
+  // A relay that cannot be reached is retried minutes apart. A tunnel rejection during that
+  // wait means the edge answers again, so it ends the wait: once, and never a relay call in
+  // flight. A wait the relay itself asked for (`Retry-After`) is kept.
+  const recoverWithRetries = Effect.fn("ManagedTunnelRecovery.recoverWithRetries")(function* (
+    attempt: Effect.Effect<boolean, E, R>,
+    request: CloudManagedEndpointRecoveryRequest | undefined,
+    onWokenByRejection: Effect.Effect<void>,
+  ) {
+    const nextRetryDelay = yield* Schedule.toStep(managedTunnelRecoveryRetrySchedule);
+    let woken = false;
+    while (true) {
+      const result = yield* Effect.result(attempt);
+      if (Result.isSuccess(result)) return result.success;
+      const error = result.failure;
+      if (!options.isRetryable(error)) return yield* Effect.fail(error);
+      const [, delay] = yield* nextRetryDelay(yield* Clock.currentTimeMillis, error).pipe(
+        Pull.catchDone(() => Effect.fail(error)),
+      );
+      const sleep = Effect.sleep(delay);
+      if (request === undefined || woken || relayRetryAfterMillis(error) !== undefined) {
+        yield* sleep;
+        continue;
+      }
+      woken = yield* Effect.raceFirst(
+        sleep.pipe(Effect.as(false)),
+        request.nextRejection.pipe(Effect.as(true)),
+      );
+      if (woken) yield* onWokenByRejection;
+    }
+  });
   return (
     config: RelayManagedEndpointRuntimeConfig,
     request?: CloudManagedEndpointRecoveryRequest,
@@ -245,15 +288,19 @@ export const makeManagedTunnelRecovery = Effect.fn("ManagedTunnelRecovery.make")
                 const onRelayRequest = Effect.sync(() => {
                   contactedRelay = true;
                 });
-                return options.recover(config, { onRelayRequest }).pipe(
-                  Effect.retry({
-                    while: options.isRetryable,
-                    schedule: managedTunnelRecoveryRetrySchedule,
+                // Woken by a rejection, this recovery is that rejection's try.
+                let tunnelRejected = request?.tunnelRejected ?? false;
+                return recoverWithRetries(
+                  options.recover(config, { onRelayRequest }),
+                  request,
+                  Effect.sync(() => {
+                    tunnelRejected = true;
                   }),
+                ).pipe(
                   Effect.onExit((exit) =>
                     Exit.isSuccess(exit) && !exit.value && !contactedRelay
                       ? Effect.void
-                      : recordRecovery(nextCooldown, request?.tunnelRejected ?? false),
+                      : recordRecovery(nextCooldown, tunnelRejected),
                   ),
                 );
               }),

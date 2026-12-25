@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -803,6 +804,215 @@ describe("CloudManagedEndpointRuntime", () => {
         ).toBe(true);
       }
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  // Moves the clocks without running timers. A suspended host's monotonic clock counts the
+  // suspended time on some platforms only; an NTP correction moves the wall clock alone.
+  const withClockSteps = <A, E, R>(
+    body: (
+      step: (duration: Duration.Input, clocks: "wall" | "both") => Effect.Effect<void>,
+    ) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const testClock = yield* Clock.Clock;
+      let wallMillis = 0;
+      let monotonicMillis = 0;
+      const wallNow = () => testClock.currentTimeMillisUnsafe() + wallMillis;
+      const monotonicNow = () =>
+        testClock.monotonicTimeNanosUnsafe() + BigInt(monotonicMillis) * 1_000_000n;
+      const steppedClock: Clock.Clock = {
+        ...testClock,
+        currentTimeMillisUnsafe: wallNow,
+        currentTimeMillis: Effect.sync(wallNow),
+        monotonicTimeNanosUnsafe: monotonicNow,
+        monotonicTimeNanos: Effect.sync(monotonicNow),
+      };
+      return yield* body((duration, clocks) =>
+        Effect.sync(() => {
+          wallMillis += Duration.toMillis(duration);
+          if (clocks === "both") monotonicMillis += Duration.toMillis(duration);
+        }),
+      ).pipe(Effect.provideService(Clock.Clock, steppedClock));
+    });
+
+  // Runs the body with a queue of the relay client log messages, so a test can await one.
+  const withRelayClientMessages = <A, E, R>(
+    body: (awaitMessage: (message: string) => Effect.Effect<unknown>) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const messages = yield* Queue.unbounded<ReadonlyArray<unknown>>();
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message)) Queue.offerUnsafe(messages, message);
+      });
+      const awaitMessage = Effect.fnUntraced(function* (message: string) {
+        while (true) {
+          const next = yield* Queue.take(messages);
+          if (next[0] === message) return next[1];
+        }
+      });
+      return yield* body(awaitMessage).pipe(
+        Effect.provide(
+          Layer.merge(
+            Logger.layer([logger], { mergeWithExisting: false }),
+            Layer.succeed(References.MinimumLogLevel, "Info"),
+          ),
+        ),
+      );
+    });
+
+  it.effect("measures connector uptime without the wall clock", () =>
+    withRelayClientMessages((awaitMessage) =>
+      withClockSteps((step) =>
+        Effect.gen(function* () {
+          const fixture = yield* makeTransportSpawner();
+          const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+          yield* runtime.applyConfig(tunnelConfig);
+          const exitAfter = Effect.fnUntraced(function* (index: number, uptime: Duration.Input) {
+            expect(yield* Queue.take(fixture.started)).toBe(index);
+            yield* fixture.observe(runtime, index);
+            yield* TestClock.adjust(uptime);
+          });
+          const exit = (index: number) =>
+            Deferred.succeed(fixture.exits[index]!, ChildProcessSpawner.ExitCode(1));
+          yield* exitAfter(0, Duration.seconds(1));
+          yield* exit(0);
+          // A step forward does not make a one-second connector stable.
+          yield* exitAfter(1, Duration.seconds(1));
+          yield* step(Duration.hours(8), "wall");
+          yield* exit(1);
+          expect(
+            yield* awaitMessage("Relay client is crash-looping; delaying restart"),
+          ).toMatchObject({ pid: 801, uptimeMillis: 1_000, restartDelayMillis: 1_000 });
+          yield* TestClock.adjust(Duration.seconds(1));
+          // A step back does not make a one-minute connector unstable, so it restarts at once.
+          yield* exitAfter(2, Duration.minutes(1));
+          yield* step(Duration.hours(-2), "wall");
+          yield* exit(2);
+          expect(yield* Queue.take(fixture.started)).toBe(3);
+        }),
+      ),
+    ),
+  );
+
+  it.effect("retries a restart that could not start the relay client", () =>
+    withRelayClientMessages((awaitMessage) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeTransportSpawner({ failSpawn: 1 });
+        const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+        yield* runtime.applyConfig(tunnelConfig);
+        expect(yield* Queue.take(fixture.started)).toBe(0);
+        yield* fixture.observe(runtime, 0);
+        yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(1));
+        // Nothing serves the recovery request, as when the relay cannot be reached.
+        yield* awaitMessage("Relay client did not start; retrying");
+        expect(fixture.spawned).toHaveLength(2);
+        yield* TestClock.adjust(Duration.seconds(1));
+        expect(yield* Queue.take(fixture.started)).toBe(2);
+        // A running connector ends the retries.
+        yield* fixture.observe(runtime, 2);
+        yield* TestClock.adjust(Duration.minutes(5));
+        expect(fixture.spawned).toHaveLength(3);
+      }),
+    ),
+  );
+
+  it.effect("stops retrying a failed restart once T3 Connect is off", () =>
+    withRelayClientMessages((awaitMessage) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeTransportSpawner({ failSpawn: 1 });
+        const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+        yield* runtime.applyConfig(tunnelConfig);
+        yield* Deferred.succeed(fixture.exits[0]!, ChildProcessSpawner.ExitCode(1));
+        yield* awaitMessage("Relay client did not start; retrying");
+        yield* runtime.applyConfig(null);
+        yield* TestClock.adjust(Duration.minutes(5));
+        expect(fixture.spawned).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.effect.each(["wall", "both"] as const)(
+    "gives an unready connector its full time again after a sleep (%s clocks moved)",
+    (clocks) =>
+      withClockSteps((step) =>
+        Effect.gen(function* () {
+          const metrics =
+            "2026-10-06T00:00:01Z INF Starting metrics server on 127.0.0.1:20241/metrics\n";
+          const httpClient = HttpClient.make((request) =>
+            Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 503 }))),
+          );
+          const fixture = yield* makeTransportSpawner();
+          const runtime = yield* buildCloudManagedEndpointRuntime(
+            fixture.spawner,
+            layerRelayClientAvailable,
+            httpClient,
+          );
+          yield* runtime.applyConfig(tunnelConfig);
+          expect(yield* Queue.take(fixture.started)).toBe(0);
+          yield* fixture.observe(runtime, 0, metrics);
+          // Five of the six failed checks before a restart, then a sleep.
+          yield* TestClock.adjust(Duration.seconds(155));
+          yield* step(Duration.hours(8), clocks);
+          yield* TestClock.adjust(Duration.seconds(150));
+          expect(fixture.killed).toEqual([]);
+          yield* TestClock.adjust(Duration.seconds(60));
+          expect(yield* Queue.take(fixture.started)).toBe(1);
+          // That restart doubled the wait. A sleep puts it back to three minutes.
+          yield* fixture.observe(runtime, 1, metrics);
+          yield* TestClock.adjust(Duration.seconds(215));
+          expect(fixture.killed).not.toContain(801);
+          yield* step(Duration.hours(8), clocks);
+          yield* TestClock.adjust(Duration.seconds(215));
+          expect(fixture.killed).toContain(801);
+        }),
+      ),
+  );
+
+  it.effect("forgets old QUIC stalls after the wall clock steps back", () =>
+    withObservedOutput((observed) =>
+      withClockSteps((step) =>
+        Effect.gen(function* () {
+          yield* step(Duration.hours(8), "wall");
+          const fixture = yield* makeTransportSpawner();
+          const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+          yield* runtime.applyConfig(tunnelConfig);
+          yield* fixture.observe(runtime, 0);
+          const connector = yield* runtime.inspectConnector;
+          // Compared with a monotonic time by the reachability check.
+          expect(yield* connector!.connectedOrConfiguredAt).toBe(0);
+          const send = (lines: string) =>
+            fixture.emit(0, lines).pipe(Effect.andThen(awaitObserved(observed, lines)));
+          yield* send(quicDialWarning.repeat(20));
+          yield* step(Duration.hours(-2), "wall");
+          yield* TestClock.adjust(Duration.minutes(6));
+          yield* fixture.observe(runtime, 0, quicDialWarning.repeat(20));
+          yield* TestClock.adjust(Duration.seconds(1));
+          expect(fixture.spawned).toHaveLength(1);
+        }),
+      ),
+    ),
+  );
+
+  it.effect("logs cloudflared's failed background lookups as harmless", () =>
+    withRelayClientMessages((awaitMessage) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeTransportSpawner();
+        const runtime = yield* buildCloudManagedEndpointRuntime(fixture.spawner);
+        yield* runtime.applyConfig(tunnelConfig);
+        // Cloudflare One (WARP) on the same machine can make both fail every few minutes.
+        for (const output of [
+          '2026-12-24T02:00:00Z ERR Failed to refresh DNS local resolver error="lookup region1.v2.argotunnel.com: i/o timeout"',
+          '2026-12-24T02:00:00Z ERR Failed to refresh feature selector error="lookup cfd-features.argotunnel.com: i/o timeout"',
+        ]) {
+          yield* fixture.emit(0, `${output}\n`);
+          expect(
+            yield* awaitMessage(
+              "Relay client background lookup failed; this does not affect the tunnel",
+            ),
+          ).toMatchObject({ output });
+        }
+      }),
+    ),
   );
 
   const rejectedLine =

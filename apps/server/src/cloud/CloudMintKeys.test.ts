@@ -24,6 +24,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as UrlParams from "effect/http/UrlParams";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -504,6 +505,69 @@ describe("CloudMintKeys", () => {
       expect(host.relay.fetches).toBe(6);
     }).pipe(Effect.provide(Layer.merge(host.layer(), crypto)));
   });
+
+  it.effect(
+    "names this machine's clock when a genuine relay token is out of its time window",
+    () => {
+      const host = makeHost();
+      const relay = keyPair();
+      const rogue = keyPair();
+      const logs: Array<string> = [];
+      const logger = Logger.make(({ message }) => void logs.push(JSON.stringify(message)));
+      const verifyAt = Effect.fn(function* (
+        privateKey: string,
+        offsetSeconds: number,
+        audience = AUDIENCE,
+      ) {
+        const iat = Math.floor((yield* Clock.currentTimeMillis) / 1_000) + offsetSeconds;
+        const token = yield* signRelayJwt({
+          privateKey,
+          typ: RELAY_HEALTH_REQUEST_TYP,
+          kid: (yield* relay.listed).kid,
+          payload: { iss: ISSUER, aud: AUDIENCE, sub: "user", iat, exp: iat + 60 },
+        });
+        const keys = yield* CloudMintKeys.CloudMintKeys;
+        const verified = yield* keys.verify(Claims, {
+          token,
+          typ: RELAY_HEALTH_REQUEST_TYP,
+          issuer: ISSUER,
+          audience,
+        });
+        return { tag: verified._tag, token };
+      });
+      return Effect.gen(function* () {
+        yield* TestClock.adjust("1 day");
+        yield* host.pin(relay.publicKey);
+
+        // Neither a forged token nor another claim says anything about the clock.
+        expect((yield* verifyAt(rogue.privateKey, 600)).tag).toBe("Rejected");
+        expect((yield* verifyAt(relay.privateKey, 0, "t3-env:other")).tag).toBe("Rejected");
+        expect(logs).toEqual([]);
+
+        const behind = yield* verifyAt(relay.privateKey, 600);
+        expect(behind.tag).toBe("Rejected");
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toContain("clock");
+        expect(logs[0]).toContain("ClaimValidationFailed.iat.future");
+        expect(logs[0]).not.toContain(behind.token);
+
+        expect((yield* verifyAt(relay.privateKey, -600)).tag).toBe("Rejected");
+        expect(logs).toHaveLength(1);
+        yield* TestClock.adjust("10 minutes");
+        expect((yield* verifyAt(relay.privateKey, -600)).tag).toBe("Rejected");
+        expect(logs).toHaveLength(2);
+        expect(logs[1]).toContain("ClaimValidationFailed.exp.expired");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            host.layer(),
+            crypto,
+            Logger.layer([logger], { mergeWithExisting: false }),
+          ),
+        ),
+      );
+    },
+  );
 
   it.effect("a relink during discovery is never undone by it", () => {
     const host = makeHost();
